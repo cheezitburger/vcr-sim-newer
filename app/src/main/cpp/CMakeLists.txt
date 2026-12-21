@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.18)
+project(vcrsim CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_FLAGS_RELEASE "-O3 -ffast-math")
+add_library(vcrsim SHARED vcr_core.cpp vcr_audio.cpp jni_bridge.cpp)
+target_include_directories(vcrsim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(vcrsim PRIVATE -O3 -ffast-math)
+target_link_libraries(vcrsim log)
