@@ -42,12 +42,12 @@ struct Params {
     double nr = 2.0, sharp = 0.32, doc = 0.15, doc_max = 11, snow = 150.0, ripple = 0.35;
     double chroma_noise = 0.9, hue_jit = 0.035, follow = 0.85, cdelay = 5.5;
     double afc = 0.045, kill = 3.0, apc = 0.18;
-    double contrast = 1.25, bright = -0.055, knee = 0.86, sat = 1.12, warm = 0.003, hl_desat = 0.55;
-    double r_smear = 0.0, r_crease = 0.0, r_drop = 0.0, r_mistrack = 0.0, r_roll = 0.0;
+    double contrast = 1.25, bright = -0.055, knee = 0.86, sat = 1.12, warm = 0.0, hl_desat = 0.55;
     double sm_bend = 1.0, sm_trail = 1.0, hmatch = 0.04, clog = 0.0;
-    double sm_snow = 0.0, sm_size = 1.0, csnow = 0.0, tbc = 0.0, rf = 1.0;
-    double cr_white = 1.0, cr_snow = 0.0, cr_size = 1.0, v_con = 1.0, v_bri = 0.0, v_sat = 1.0;
+    double sm_snow = 0.0, sm_size = 1.0, sm_white = 1.0, csnow = 0.0, tbc = 0.0, rf = 1.0;
+    double cr_white = 1.0, cr_snow = 0.0, cr_size = 1.0, v_con = 1.0, v_bri = 0.0, v_sat = 1.0, v_tint = 0.0;
     double a_rip = 0.0, a_hiss = 1.0, a_wow = 1.0, a_muffle = 0.0, a_drive = 1.0;
+    double ov_left = 1.0, ov_col = 1.14, ov_slip = 0.18, ov_wow = 1.1, ov_turn = 1.94, ov_dist = 150.0;
     double nlemph = 1.0, ynr = 0.0, autotrack = 0.0, sn_grain = 0.4, comp_in = 1.0, tv_dec = 1.0, tape_speed = 0.0, heads = 4.0;
     double pc1 = 0.0, pc1_y = 0.92, pc1_size = 1.0, pc1_white = 1.0, pc1_snow = 0.0, pc1_speed = 0.0;
     double pc2 = 0.0, pc2_y = 0.06, pc2_size = 1.0, pc2_white = 1.0, pc2_snow = 0.0, pc2_speed = 0.0;
@@ -60,9 +60,10 @@ struct Params {
     static std::vector<std::string> keys();
 };
 
-std::vector<std::string> preset_names();
-std::string find_preset(const std::string& name);
-Params make_params(const std::string& preset);
+#define DPSP DefaultPresetSyndromePrevention
+struct DPSP {
+    static std::vector<std::pair<std::string, double>> roll();
+};
 
 struct AudioEvent {
     std::string kind;
@@ -70,6 +71,7 @@ struct AudioEvent {
     double L = 1;
     int64_t sd = 0;
     double w = 0, sc = 0, fin = 1, fout = 1, amp = 0, rate = 0, peak = 0;
+    int64_t from = INT64_MIN;
 };
 
 struct SpeedGeom {
@@ -80,6 +82,8 @@ SpeedGeom speed_geom(const Params& P);
 std::vector<float> vcr_audio(const std::vector<float>& x, const Params& P, const std::vector<AudioEvent>& events, int gen,
                              uint64_t seed, const std::function<void(float)>& progress = nullptr);
 
+void over_audio(std::vector<float>& x, const std::vector<float>& take, double t0, double len, const Params& P);
+
 void set_macrovision(bool on);
 bool macrovision();
 
@@ -87,14 +91,27 @@ class FrameSource {
 public:
     virtual ~FrameSource() = default;
     virtual std::shared_ptr<const std::vector<uint8_t>> frame_for_field(int64_t j) = 0;
+    virtual int64_t length() const { return -1; }
+};
+
+class Overlay {
+public:
+    virtual ~Overlay() = default;
+    virtual void pass(std::vector<float>& y, std::vector<std::complex<float>>& c, int64_t at, double knob, double servo) = 0;
 };
 
 class Engine {
 public:
-    Engine(std::shared_ptr<FrameSource> src, const std::string& preset, int gen = 1, uint64_t seed = 1, int preroll = 8);
+    Engine(std::shared_ptr<FrameSource> src, int gen = 1, uint64_t seed = 1, int preroll = 8);
     ~Engine();
     Params& params();
     void event(const std::string& kind);
+    void record_over(std::shared_ptr<FrameSource> s);
+    std::vector<int64_t> overs() const;
+    int64_t over_end() const;
+    void set_overlay(std::shared_ptr<Overlay> o);
+    void set_seek(bool on);
+    void set_rough_start(bool on);
     void set_gen(int g);
     void prime(int preroll = 8);
     const std::vector<uint8_t>& next_frame();

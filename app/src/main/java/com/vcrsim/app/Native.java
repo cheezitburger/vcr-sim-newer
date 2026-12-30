@@ -16,9 +16,9 @@ public final class Native {
 
     public static native long create();
 
-    public static native void start(long h, String preset, int gen, long seed, String[] keys, double[] vals);
+    public static native void start(long h, int gen, long seed, String[] keys, double[] vals);
 
-    public static void start(long h, String preset, int gen, long seed, java.util.Map<String, Double> m) {
+    public static void start(long h, int gen, long seed, java.util.Map<String, Double> m) {
         String[] k = new String[m.size()];
         double[] v = new double[m.size()];
         int i = 0;
@@ -26,7 +26,7 @@ public final class Native {
             k[i] = e.getKey();
             v[i++] = e.getValue();
         }
-        start(h, preset, gen, seed, k, v);
+        start(h, gen, seed, k, v);
     }
 
     public static native void closeSource(long h);
@@ -45,15 +45,21 @@ public final class Native {
 
     public static native void setParam(long h, String key, double value);
 
-    public static native double presetValue(String preset, String key);
+    public static native double baseValue(String key);
 
-    public static native String[] presets();
-
-    public static native String findPreset(String name);
+    public static native String dpsp();
 
     public static native void event(long h, String kind);
 
     public static native void setGen(long h, int gen);
+
+    public static native void recordOver(long h, long take);
+
+    public static native long overStart(long h, int i);
+
+    public static native long overEnd(long h);
+
+    public static native float[] overAudio(long h, float[] x, float[] take, double startSec, double lenSec);
 
     public static native void setMacrovision(boolean on);
 

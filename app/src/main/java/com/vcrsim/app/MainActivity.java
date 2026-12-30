@@ -66,19 +66,40 @@ public class MainActivity extends Activity {
     static final class Tw {
         final String label, key;
         final double lo, hi;
+        final String[] opts;
 
-        Tw(String label, String key, double lo, double hi) {
+        Tw(String label, String key, double lo, double hi, String... opts) {
             this.label = label;
             this.key = key;
             this.lo = lo;
             this.hi = hi;
+            this.opts = opts;
+        }
+
+        int steps() {
+            return opts.length > 1 ? opts.length - 1 : 1000;
+        }
+
+        int pos(double v) {
+            return (int) Math.round(steps() * (Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo));
+        }
+
+        double at(int i) {
+            return lo + (hi - lo) * i / steps();
+        }
+
+        double fit(double v) {
+            return opts.length > 1 ? at(pos(v)) : Math.max(lo, Math.min(hi, v));
+        }
+
+        String show(double v) {
+            return opts.length > 1 ? opts[pos(v)] : fmt(v);
         }
     }
 
     static final class Cfg {
         boolean camera, fit, stab, torch;
-        Uri video;
-        String preset;
+        Uri video, over;
         int gen, rot;
         Map<String, Double> vals;
     }
@@ -86,20 +107,20 @@ public class MainActivity extends Activity {
     static final Tw[] TAPE = {new Tw("snow", "head_noise", 0, 0.12), new Tw("tracking", "track", -0.7, 0.7),
             new Tw("head switch", "hs_pos", 0, 45), new Tw("switch gap", "hs_gap", 0, 900), new Tw("switch skew", "hs_skew", 0, 150),
             new Tw("head wear", "wear", 0, 1), new Tw("dropouts", "drop_rate", 0, 12), new Tw("jitter", "jitter", 0, 2),
-            new Tw("chroma noise", "chroma_noise", 0, 14), new Tw("colour bleed", "cbleed", 0, 1), new Tw("sharpness", "sharp", 0, 3),
-            new Tw("tape speed (0 SP, 1 LP, 2 EP)", "tape_speed", 0, 2), new Tw("deck heads (2 or 4)", "heads", 2, 4)};
+            new Tw("chroma noise", "chroma_noise", 0, 14), new Tw("colour bleed", "cbleed", 0, 1), new Tw("colour shift", "cdelay", -30, 60), new Tw("sharpness", "sharp", 0, 3),
+            new Tw("tape speed", "tape_speed", 0, 2, "SP", "LP", "EP"), new Tw("deck heads", "heads", 2, 4, "2", "4")};
     static final Tw[] VCR = {new Tw("comp threshold", "doc", 0, 0.6), new Tw("comp reach", "doc_max", 0, 40),
             new Tw("lost level", "snow", 0, 260), new Tw("smear bend", "sm_bend", 0, 3), new Tw("smear trail", "sm_trail", 0, 3),
             new Tw("noise canceller", "nr", 0, 14), new Tw("luma bandwidth", "luma_mhz", 1, 3.4), new Tw("sync lock", "afc", 0.01, 0.25),
             new Tw("colour killer", "kill", 0, 12), new Tw("azimuth leak", "adj", 0, 0.5), new Tw("head mismatch", "hmatch", 0, 0.5),
             new Tw("dirty head", "clog", 0, 1), new Tw("nonlinear emphasis", "nlemph", 0, 1.5),
-            new Tw("hq noise reducer", "ynr", 0, 10), new Tw("auto tracking", "autotrack", 0, 1)};
-    static final Tw[] VCR2 = {new Tw("smear snow", "sm_snow", 0, 1), new Tw("smear size", "sm_size", 0.3, 6),
+            new Tw("hq noise reducer", "ynr", 0, 10), new Tw("auto tracking", "autotrack", 0, 1, "off", "on")};
+    static final Tw[] VCR2 = {new Tw("smear snow", "sm_snow", 0, 1), new Tw("smear size", "sm_size", 0.3, 6), new Tw("smear white", "sm_white", 0, 2),
             new Tw("chroma snow", "csnow", 0, 1), new Tw("rf level", "rf", 0.1, 1.5), new Tw("tbc", "tbc", 0, 1),
             new Tw("crease white", "cr_white", 0, 1), new Tw("crease snow", "cr_snow", 0, 1), new Tw("crease size", "cr_size", 0.3, 6),
-            new Tw("contrast", "v_con", 0, 2.5), new Tw("brightness", "v_bri", -0.5, 0.5), new Tw("saturation", "v_sat", 0, 3),
-            new Tw("snow grain", "sn_grain", 0, 1), new Tw("composite input (0 off, 1 on)", "comp_in", 0, 1),
-            new Tw("tv decoder (0 s-video, 1 notch, 2 comb)", "tv_dec", 0, 2)};
+            new Tw("contrast", "v_con", 0, 2.5), new Tw("brightness", "v_bri", -0.5, 0.5), new Tw("saturation", "v_sat", 0, 3), new Tw("tv tint", "v_tint", -45, 45),
+            new Tw("snow grain", "sn_grain", 0, 1), new Tw("composite input", "comp_in", 0, 1, "off", "on"),
+            new Tw("tv decoder", "tv_dec", 0, 2, "s-video", "notch", "comb")};
     static final Tw[] SND = {new Tw("damage rip", "a_rip", 0, 1), new Tw("hiss", "a_hiss", 0, 5), new Tw("wow & flutter", "a_wow", 0, 8),
             new Tw("muffle", "a_muffle", 0, 1), new Tw("saturation", "a_drive", 0.3, 5)};
     static final String[] PANEL_NAMES = {"tape", "vcr", "deck options 2", "sound"};
@@ -116,13 +137,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    static final int REQ_VIDEO = 1, REQ_QR = 4;
+    static final int REQ_VIDEO = 1, REQ_QR = 4, REQ_OVER = 5;
     static final int BG = 0xFF17181B, CARD = 0xFF222429, FG = 0xFFE8E8E8, DIM = 0xFF9A9DA5, ACCENT = 0xFFD94848;
     static final Object HL = new Object();
     static final Object RESTART = new Object();
     static final String STAR = "★ ";
     static final String DEFAULT_NAME = "default";
-    static final String DEFAULT_PRESET = "VCR1|default|tape 5 - clean|1|head_noise=0.012,track=0.03,hs_pos=11.79,hs_gap=60.0,hs_skew=2.0,wear=0.0,drop_rate=0.004,jitter=0.1,chroma_noise=0.9,cbleed=0.0,sharp=1.833,doc=0.15,doc_max=11.0,snow=150.0,sm_bend=1.0,sm_trail=1.0,nr=2.0,luma_mhz=2.25,afc=0.045,kill=3.0,adj=0.08,hmatch=0.04,clog=0.235,sm_snow=0.15,sm_size=4.8201,csnow=0.258,rf=1.0,tbc=0.0,cr_white=0.544,cr_snow=0.081,cr_size=3.7941,v_con=1.27,v_bri=-0.016,v_sat=1.55,a_rip=0.111,a_hiss=1.0,a_wow=1.0,a_muffle=0.0,a_drive=1.0";
 
     final Handler ui = new Handler(Looper.getMainLooper());
     HandlerThread ctlThread;
@@ -132,15 +152,15 @@ public class MainActivity extends Activity {
     final Map<String, TextView> vals = new LinkedHashMap<>();
     final Map<String, Tw> twByKey = new LinkedHashMap<>();
 
-    String[] presets;
     final List<String> spinItems = new ArrayList<>();
     ArrayAdapter<String> spinAdapter;
     SharedPreferences store;
-    String preset;
-    Presets.P active;
+    Presets.P first, active;
     int gen = 1;
     boolean mv = false;
-    Uri video;
+    Uri video, over;
+    double overSec;
+    volatile Take previewTake;
     int mode;
     boolean cameraMode, resumed;
 
@@ -270,8 +290,7 @@ public class MainActivity extends Activity {
         ctl = new Handler(ctlThread.getLooper());
         store = getSharedPreferences("user_presets", MODE_PRIVATE);
         stamp = new DateStamp(this);
-        presets = Native.presets();
-        preset = presets[0];
+        first = Presets.decode("VCR1|default||1|" + Native.dpsp());
         for (Tw[] p : PANELS)
             for (Tw t : p) twByKey.put(t.key, t);
         for (Tw[] p : CREASES)
@@ -289,7 +308,7 @@ public class MainActivity extends Activity {
         bmp = Bitmap.createBitmap(Renderer.W, Renderer.H, Bitmap.Config.ARGB_8888);
         bmp.eraseColor(Color.BLACK);
         preview.setImageBitmap(bmp);
-        active = Presets.decode(DEFAULT_PRESET);
+        active = first;
         applyPreset(active);
         fillSpinner(DEFAULT_NAME);
         updateDateBtn();
@@ -432,14 +451,6 @@ public class MainActivity extends Activity {
         title = text("vcr sim", 20, FG);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(dp(2), dp(4), dp(4), dp(6));
-        title.setOnLongClickListener(v -> {
-            mv = !mv;
-            Native.setMacrovision(mv);
-            title.setText(mv ? "vcr sim  [macrovision]" : "vcr sim");
-            setStatus("macrovision " + (mv ? "on" : "off"));
-            restartPreview();
-            return true;
-        });
         tr.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         Button home = button("◂ input", v -> showChooser());
         home.setTextSize(12);
@@ -579,12 +590,15 @@ public class MainActivity extends Activity {
 
         LinearLayout gc = card("glitches");
         String[][] evs = {{"smear", "smear"}, {"crease", "crease"}, {"dropouts", "dropouts"}, {"mistrack", "mistrack"},
-                {"track −", "track-"}, {"track +", "track+"}};
+                {"track −", "track-"}, {"track +", "track+"}, {"record over", "over"}};
         LinearLayout er = row();
         int n = 0;
         for (String[] e : evs) {
             final String k = e[1];
-            er.addView(button(e[0], v -> sendEvent(k)), lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            er.addView(button(e[0], v -> {
+                if (k.equals("over") && !cameraMode) pickOver();
+                else sendEvent(k);
+            }), lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
             if (++n % 3 == 0) {
                 gc.addView(er);
                 er = row();
@@ -650,6 +664,14 @@ public class MainActivity extends Activity {
         c.addView(tweakPanel);
 
         runBtn = button("RUN IT!", v -> onRun());
+        runBtn.setOnLongClickListener(v -> {
+            mv = !mv;
+            Native.setMacrovision(mv);
+            title.setText(mv ? "vcr sim  [macrovision]" : "vcr sim");
+            setStatus("macrovision " + (mv ? "on" : "off"));
+            restartPreview();
+            return true;
+        });
         runBtn.setTextSize(20);
         runBtn.setTypeface(Typeface.DEFAULT_BOLD);
         runBtn.setBackground(round(ACCENT, 14));
@@ -690,12 +712,7 @@ public class MainActivity extends Activity {
             for (Tw t : PANELS[g]) addSlider(p, t);
         }
         Button back = button("back to preset", v -> {
-            if (active != null) {
-                applyPreset(active);
-            } else {
-                resetTweaks();
-                applyAllTweaks();
-            }
+            applyPreset(active);
         });
         p.addView(back, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
         LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -712,12 +729,12 @@ public class MainActivity extends Activity {
         hr.addView(val, new LinearLayout.LayoutParams(dp(70), ViewGroup.LayoutParams.WRAP_CONTENT));
         p.addView(hr);
         SeekBar sb = new SeekBar(this);
-        sb.setMax(1000);
+        sb.setMax(t.steps());
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int prog, boolean fromUser) {
                 if (!fromUser) return;
-                setTweak(t.key, t.lo + (t.hi - t.lo) * prog / 1000.0);
+                setTweak(t.key, t.at(prog));
             }
 
             @Override
@@ -756,20 +773,20 @@ public class MainActivity extends Activity {
         SeekBar sb = bars.get(key);
         TextView tv = vals.get(key);
         if (t == null || sb == null) return;
-        sb.setProgress((int) Math.round(1000 * (v - t.lo) / (t.hi - t.lo)));
-        tv.setText(fmt(v));
+        sb.setProgress(t.pos(v));
+        tv.setText(t.show(v));
     }
 
     void resetTweaks() {
         tweaks.clear();
-        for (Tw t : twByKey.values()) showValue(t.key, Native.presetValue(preset, t.key));
+        for (Tw t : twByKey.values()) showValue(t.key, Native.baseValue(t.key));
         refreshCreases();
     }
 
     double currentValue(String key) {
         Double v = tweaks.get(key);
         if (v == null && cameraMode && key.equals("comp_in")) return 0;
-        return v != null ? v : Native.presetValue(preset, key);
+        return v != null ? v : Native.baseValue(key);
     }
 
     Map<String, Double> allValues() {
@@ -792,10 +809,10 @@ public class MainActivity extends Activity {
 
     void setTweak(String key, double v) {
         Tw t = twByKey.get(key);
-        if (t != null) v = Math.max(t.lo, Math.min(t.hi, v));
+        if (t != null) v = t.fit(v);
         tweaks.put(key, v);
         TextView tv = vals.get(key);
-        if (tv != null) tv.setText(fmt(v));
+        if (tv != null) tv.setText(t != null ? t.show(v) : fmt(v));
         final double vv = v;
         withHandle(h -> Native.setParam(h, key, vv));
     }
@@ -830,28 +847,19 @@ public class MainActivity extends Activity {
     void pickPreset(int position) {
         if (position < 0 || position >= spinItems.size()) return;
         String item = spinItems.get(position);
-        if (item.equals(DEFAULT_NAME) || item.startsWith(STAR)) {
-            Presets.P p = Presets.decode(item.equals(DEFAULT_NAME) ? DEFAULT_PRESET : store.getString(item.substring(STAR.length()), null));
-            if (p != null) {
-                active = p;
-                applyPreset(p);
-            }
-            return;
-        }
-        active = null;
-        preset = item;
-        resetTweaks();
-        restartPreview();
+        Presets.P p = item.equals(DEFAULT_NAME) ? first : Presets.decode(store.getString(item.substring(STAR.length()), null));
+        if (p == null) return;
+        active = p;
+        applyPreset(p);
     }
 
     void applyPreset(Presets.P p) {
-        preset = Native.findPreset(p.base);
         gen = 1;
         resetTweaks();
         for (Map.Entry<String, Double> e : p.vals.entrySet()) {
             Tw t = twByKey.get(e.getKey());
             if (t == null) continue;
-            double v = Math.max(t.lo, Math.min(t.hi, e.getValue()));
+            double v = t.fit(e.getValue());
             tweaks.put(t.key, v);
             showValue(t.key, v);
         }
@@ -862,7 +870,6 @@ public class MainActivity extends Activity {
     Presets.P currentPreset(String name) {
         Presets.P p = new Presets.P();
         p.name = name;
-        p.base = preset;
         p.gen = gen;
         p.vals.putAll(tweaks);
         return p;
@@ -901,7 +908,7 @@ public class MainActivity extends Activity {
         }
         new AlertDialog.Builder(this).setTitle("delete " + cur + "?").setPositiveButton("delete", (d, w) -> {
             store.edit().remove(cur).apply();
-            active = Presets.decode(DEFAULT_PRESET);
+            active = first;
             applyPreset(active);
             fillSpinner(DEFAULT_NAME);
             setStatus("deleted preset " + cur);
@@ -988,7 +995,6 @@ public class MainActivity extends Activity {
                 String name = Presets.clean(p.name);
                 if (name.isEmpty()) name = "preset";
                 p.name = name;
-                p.base = Native.findPreset(p.base);
                 store.edit().putString(name, Presets.encode(p)).apply();
                 active = p;
                 applyPreset(p);
@@ -1103,9 +1109,41 @@ public class MainActivity extends Activity {
         startActivityForResult(i, REQ_VIDEO);
     }
 
+    void pickOver() {
+        if (mode != 1 || video == null) return;
+        Renderer r = renderer;
+        if (r != null) {
+            r.hold = true;
+        } else {
+            VideoDecoder d = previewDecoder;
+            double[] t = {0};
+            withHandle(h -> t[0] = Native.fieldIndex(h) / (2 * Renderer.FPS));
+            overSec = d != null && d.durationSec > 0 ? t[0] % d.durationSec : t[0];
+        }
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("video/*");
+        startActivityForResult(i, REQ_OVER);
+    }
+
+    void gotOver(Uri u) {
+        Renderer r = renderer;
+        if (r != null) {
+            if (u != null) r.recordOver(u);
+            r.hold = false;
+            return;
+        }
+        over = u;
+        toast(u == null ? "nothing taped over" : String.format(Locale.US, "taping over at %d:%02d", (int) overSec / 60, (int) overSec % 60));
+    }
+
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_OVER) {
+            gotOver(res == RESULT_OK && data != null ? data.getData() : null);
+            return;
+        }
         if (res != RESULT_OK || data == null || data.getData() == null) return;
         Uri u = data.getData();
         if (req == REQ_VIDEO) {
@@ -1114,6 +1152,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
             video = u;
+            over = null;
             Native.crumb("picked video");
             fileLabel.setText(displayName(u));
             enter(1);
@@ -1135,11 +1174,11 @@ public class MainActivity extends Activity {
         Cfg c = new Cfg();
         c.camera = cameraMode;
         c.video = video;
+        c.over = cameraMode ? null : over;
         c.fit = cbFit.isChecked();
         c.stab = false;
         c.torch = cbLight.isChecked();
         c.rot = camRot;
-        c.preset = preset;
         c.gen = gen;
         c.vals = allValues();
         return c;
@@ -1200,7 +1239,6 @@ public class MainActivity extends Activity {
         previewRunning = true;
         if (previewDecoder != null) previewDecoder.start();
         final boolean live = c.camera;
-        final String pre = c.preset;
         final int camFps = cam != null ? cam.fps() : 0;
         previewThread = new Thread(() -> {
             int[][] bufs = {new int[Renderer.W * Renderer.H], new int[Renderer.W * Renderer.H]};
@@ -1208,7 +1246,7 @@ public class MainActivity extends Activity {
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
                 Native.crumb("preview: starting engine");
-                Native.start(h, pre, c.gen, 1, c.vals);
+                Native.start(h, c.gen, 1, c.vals);
                 for (Map.Entry<String, Double> e : c.vals.entrySet()) Native.setParam(h, e.getKey(), e.getValue());
                 Native.crumb("preview: engine started, first frame");
                 ui.post(() -> {
@@ -1224,7 +1262,15 @@ public class MainActivity extends Activity {
                 int blackRun = 0;
                 long lastPushed = 0;
                 long t0 = System.nanoTime();
+                int played = 0;
                 while (previewRunning) {
+                    if (++played == 45 && c.over != null) {
+                        try {
+                            previewTake = new Take(this, c.over, true, c.fit, h);
+                        } catch (Exception e) {
+                            say("can't open that video: " + e.getMessage());
+                        }
+                    }
                     final int[] px = bufs[bi];
                     bi ^= 1;
                     Native.nextFrame(h, px);
@@ -1277,6 +1323,7 @@ public class MainActivity extends Activity {
         previewRunning = false;
         long h = previewHandle;
         if (h != 0) Native.closeSource(h);
+        if (previewTake != null) previewTake.close();
         if (previewThread != null) {
             try {
                 previewThread.join(4000);
@@ -1284,6 +1331,8 @@ public class MainActivity extends Activity {
             }
         }
         if (previewDecoder != null) previewDecoder.stop();
+        if (previewTake != null) previewTake.free();
+        previewTake = null;
         if (cam != null) {
             cam.stop();
             cam = null;
@@ -1468,8 +1517,8 @@ public class MainActivity extends Activity {
             toast("pick a video first");
             return;
         }
-        final Renderer r = new Renderer(this, video, preset, gen, new LinkedHashMap<>(tweaks), cbAudio.isChecked(), cbDeint.isChecked(),
-                cbFit.isChecked());
+        final Renderer r = new Renderer(this, video, gen, new LinkedHashMap<>(tweaks), cbAudio.isChecked(), cbDeint.isChecked(),
+                cbFit.isChecked(), over, overSec);
         renderer = r;
         runBtn.setText("STOP");
         bar.setVisibility(View.VISIBLE);

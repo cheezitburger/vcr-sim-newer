@@ -85,7 +85,7 @@ struct Flake {
 struct Cont {
     std::string kind;
     double t0 = 0, TL = 1, th = 0, sig = 1, pk = 0, ox = 0, lag = 0, fa[3] = {0, 0, 0}, ff[3] = {1, 1, 1}, fp[3] = {0, 0, 0};
-    double fin = 1, fout = 1, amp = 0, prox = 0, ph3[3] = {0, 0, 0}, a = 0, f = 1, ph = 0;
+    double fin = 1, fout = 1, amp = 0, prox = 0, ph3[3] = {0, 0, 0}, a = 0, f = 1, ph = 0, from = -1e300;
     double rf = 60, rm[3] = {3, 5, 7}, rq[7] = {0}, rg[2] = {5, 9};
 };
 
@@ -104,6 +104,7 @@ void audio_plan(const Params& P, const std::vector<AudioEvent>& events, double d
         R q({ev.sd, 9});
         Cont c;
         c.kind = ev.kind;
+        if (ev.from != INT64_MIN) c.from = ev.from / FR;
         if (ev.kind == "dropouts") {
             int64_t m = q.pois(ev.rate * ev.L * (2 / M_PI) / 12.65);
             for (int64_t i = 0; i < m; i++) {
@@ -181,7 +182,7 @@ void audio_ctl(const std::vector<double>& t, const std::vector<Cont>& cont, doub
         double dmmax = 0;
         for (size_t j = 0; j < n; j++) {
             double u = (t[j] - c.t0) / c.TL;
-            double on = (u >= 0 && u <= 1) ? 1.0 : 0.0;
+            double on = (u >= 0 && u <= 1 && t[j] >= c.from) ? 1.0 : 0.0;
             double d = 0;
             if (c.kind == "dropouts") {
                 d = 0.5 * std::sin(M_PI * std::min(1.0, std::max(0.0, u))) * on;
@@ -470,6 +471,18 @@ std::vector<float> vcr_audio(const std::vector<float>& xin, const Params& P, con
         x.swap(out);
     }
     return x;
+}
+
+void over_audio(std::vector<float>& x, const std::vector<float>& take, double t0, double len, const Params& P) {
+    const double R = 48000;
+    const size_t a = (size_t)std::max(0.0, t0 * R), n = (size_t)std::max(0.0, len * R), b = a + n;
+    const size_t e = b + (size_t)((P.ov_dist + 96.3) * speed_geom(P).sf / 33.35 * R);
+    if (x.size() < b) x.resize(b, 0.0f);
+    for (size_t i = a; i < b; i++) {
+        const float g = std::min(1.0f, std::min(i - a, b - 1 - i) / 240.0f);
+        x[i] = i - a < take.size() ? g * take[i - a] : 0.0f;
+    }
+    for (size_t i = b; i < std::min(e, x.size()); i++) x[i] = 0.0f;
 }
 
 }

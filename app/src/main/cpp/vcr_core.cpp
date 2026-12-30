@@ -389,7 +389,7 @@ FiltCache g_filt;
 struct Scratch {
     std::vector<double> tf;
     std::vector<float> A, Bv, gzv, ire, env, mag, Y, lo, Y0, xp, sy, yr, q1, q2, q3;
-    std::vector<cf> r, gn, gs, hn, c, cn, cs, cp, tmp, sc;
+    std::vector<cf> r, gn, gs, hn, c, cn, cs, cp, tmp, sc, rb;
     std::vector<uint8_t> drop, dd;
 };
 Scratch& scratch(int slot) {
@@ -1030,12 +1030,93 @@ std::shared_ptr<Chunk> encode_field(const std::vector<uint8_t>& rgb, int f, int6
     return ch;
 }
 
+struct OldTape {
+    static constexpr int CW = 76, CH = 120, N = 256;
+    struct Snap {
+        int64_t fr;
+        int8_t uv[CH][CW][2];
+    };
+
+    void put(const std::vector<cf>& c, int64_t j) {
+        if (j & 1) return;
+        auto s = std::make_shared<Snap>();
+        s->fr = j >> 1;
+        const cf* p = c.data() + (20 * LINE + ACT0) / D;
+        for (int r = 0; r < CH; r++)
+            for (int x = 0; x < CW; x++) {
+                const cf *a = p + 2 * r * LD + 2 * x, *b = a + LD;
+                cf v = 0.5f * (a[0] + a[1] + b[0] + b[1]);
+                s->uv[r][x][0] = (int8_t)std::lround(std::min(127.0f, std::max(-127.0f, v.real())));
+                s->uv[r][x][1] = (int8_t)std::lround(std::min(127.0f, std::max(-127.0f, v.imag())));
+            }
+        std::lock_guard<std::mutex> lk(mu_);
+        ring_[((s->fr % N) + N) % N] = s;
+    }
+
+    void put_rgb(const std::vector<uint8_t>& f, int64_t j) {
+        if (j & 1) return;
+        auto s = std::make_shared<Snap>();
+        s->fr = j >> 1;
+        const float ku = 2 * 92.5f * 0.492f / 255, kv = 2 * 92.5f * 0.877f / 255;
+        for (int r = 0; r < CH; r++)
+            for (int x = 0; x < CW; x++) {
+                const int px = std::min(W - 8, (ACT0 + 2 * D * x - CAP0) * W / CAPW);
+                float c[3] = {0, 0, 0};
+                for (int a = 0; a < 4; a++) {
+                    const uint8_t* q = f.data() + ((size_t)(4 * r + a) * W + px) * 3;
+                    for (int b = 0; b < 24; b++) c[b % 3] += q[b];
+                }
+                const float R = c[0] / 32, G = c[1] / 32, B = c[2] / 32, Y = 0.299f * R + 0.587f * G + 0.114f * B;
+                s->uv[r][x][0] = (int8_t)std::lround(std::min(127.0f, std::max(-127.0f, ku * (B - Y))));
+                s->uv[r][x][1] = (int8_t)std::lround(std::min(127.0f, std::max(-127.0f, kv * (R - Y))));
+            }
+        std::lock_guard<std::mutex> lk(mu_);
+        ring_[((s->fr % N) + N) % N] = s;
+    }
+
+    std::shared_ptr<const Snap> get(int64_t j) {
+        int64_t fr = j >> 1;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& s = ring_[((fr % N) + N) % N];
+        return s && s->fr == fr ? s : nullptr;
+    }
+
+    static void line(const Snap& s, int ln, bool flip, float col, cf* o) {
+        static const float BW[10] = {0.022f, 0.25f, 0.75f, 0.978f, 1, 1, 0.978f, 0.75f, 0.25f, 0.022f};
+        std::fill(o, o + LD + 2, cf(0, 0));
+        if (ln < 0 || ln >= 9)
+            for (int i = 0; i < 10; i++) o[14 + i] = cf(-20.0f * BW[i], 0);
+        int row = ln < 0 ? ln + 242 : ln - 20;
+        if (row < 0 || row >= 240 || col <= 0) return;
+        float rv = std::min(CH - 1.001f, std::max(0.0f, (row - 0.5f) * 0.5f));
+        int r0 = (int)rv;
+        float f = rv - r0, g0 = 0.5f * col * (1 - f), g1 = 0.5f * col * f;
+        cf q[CW + 1];
+        for (int x = 0; x < CW; x++) {
+            int sx = flip ? CW - 1 - x : x;
+            const int8_t *a = s.uv[r0][sx], *b = s.uv[r0 + 1][sx];
+            q[x] = cf(a[0] * g0 + b[0] * g1, a[1] * g0 + b[1] * g1);
+        }
+        q[CW] = q[CW - 1];
+        cf* v = o + ACT0 / D;
+        for (int x = 0; x < CW; x++) {
+            v[2 * x] += x ? 0.25f * q[x - 1] + 0.75f * q[x] : q[0];
+            if (ACT0 / D + 2 * x + 1 < LD) v[2 * x + 1] += 0.75f * q[x] + 0.25f * q[x + 1];
+        }
+    }
+
+private:
+    std::mutex mu_;
+    std::shared_ptr<const Snap> ring_[N];
+};
+
 struct Event {
     std::string kind;
     int64_t k0;
     int64_t sd;
     double L = 1, sc = 0, drift = 0, w = 0, wp[3] = {0, 0, 0}, bend = 0, res = 0, rd = 1, fl = 0, fd = 1, ca = 0, cd = 1, specks = 0;
     double ss = 0, amp = 0, fin = 1, fout = 1, wan = 0, rate = 0, peak = 0, tilt = 0;
+    int64_t from = INT64_MIN;
 };
 
 struct Drop {
@@ -1130,7 +1211,7 @@ public:
         return tr;
     }
 
-    void add_event(const std::string& kind, int64_t k0, Rng& rng) {
+    void add_event(const std::string& kind, int64_t k0, Rng& rng, bool peak = false) {
         Event e;
         e.kind = kind;
         e.k0 = k0;
@@ -1166,6 +1247,10 @@ public:
             e.L = rng.uniform(70, 200);
             e.peak = rng.sign() * rng.uniform(0.65, 1.0);
             e.tilt = rng.sign() * rng.uniform(0.4, 1.1);
+            if (peak) {
+                e.from = k0;
+                e.k0 = k0 - (int64_t)(0.3 * e.L);
+            }
         } else {
             return;
         }
@@ -1232,7 +1317,7 @@ public:
                 double tail = 3.0 * (0.45 * band + 7.0 * ns * sz * ln) + 4.0 * ln;
                 ulim = std::max(1.0, (1.03 + band + tail - ev.sc) / ev.drift);
             }
-            if (u < 0 || u > ulim) continue;
+            if (u < 0 || u > ulim || k < ev.from) continue;
             Rng r({ev.sd, k & 0x7fffffff});
             if (ev.kind == "smear") {
                 double env = 1.0, ln = 1.0 / 262.5;
@@ -1243,8 +1328,18 @@ public:
                 double top = bot - (P->doc_max + ev.w * wide * sz + 1) * ln;
                 double sig = 0.45 * (bot - top) + 7.0 * ns * sz * ln;
                 double smt = P->sm_trail;
+                double sw = clampd(P->sm_white, 0, 2), dry = 1 - 0.93 * ns;
+                double hold = std::max(0.0, 1 - sw);
+                double lift = sw < 1 ? dry * (0.65 * std::pow(sw, 0.45) + 1.85 * std::pow(sw, 8.0)) : 2.5 * (dry + (sw - 1) * (1 - dry));
                 for (int q = 0; q < nl; q++) {
-                    sp[q] += 2.5 * (1 - 0.93 * ns) * smoothstep((sg[q] - top) / (1.2 * ln)) * (1 - smoothstep((sg[q] - bot) / ln));
+                    double in = smoothstep((sg[q] - top) / (1.2 * ln)) * (1 - smoothstep((sg[q] - bot) / ln));
+                    if (hold <= 0) {
+                        sp[q] += lift * in;
+                    } else {
+                        sp[q] += lift * in * std::max(0.0, 1 + 0.45 * hold * r.normal());
+                        xc[q] += 5.0 * hold * dry * in;
+                        dtau[q] += 5.0 * hold * in * r.normal();
+                    }
                     if (ns > 0) {
                         double t = (sg[q] - 0.5 * (top + bot)) / sig;
                         nz[q] += 0.7 * ns * std::exp(-0.5 * t * t) * (0.85 + 0.3 * r.uniform());
@@ -1333,30 +1428,164 @@ public:
         return it != sv_corr.end() ? it->second : sv_last;
     }
 
-    std::mutex spmu;
-    int64_t sp_k0 = -1, sp_sd = 0;
-    double sp_ph = 0, sp_fx = 0, sp_ft = 0, sp_fh = 0;
-    bool sp_cut = false;
-    std::shared_ptr<const Track> sp_old[2];
+    struct Over {
+        int64_t k0 = -1, lag = 0, sd = 0;
+        std::shared_ptr<std::atomic<int64_t>> end;
+        double dir = 1, mid = 1, kick = 0, v0 = 0, hue = 0, hd = 0, sk = 1, cv = 0, ph[6] = {0};
+    };
 
-    void splice(int64_t know, int64_t kstart, Rng& r, bool cut) {
-        std::shared_ptr<const Track> a, b;
-        if (know >= 2) {
-            a = tape->track(know - 1);
-            b = tape->track(know - 2);
-        }
+    static Over make_over(int64_t sd, int64_t k0) {
+        static const bool fixed = getenv("VCR_SYNC") != nullptr;
+        Rng r({sd, 79, fixed ? 0 : (int64_t)std::chrono::system_clock::now().time_since_epoch().count()});
+        Over o;
+        o.k0 = k0;
+        o.lag = 300 + 2 * r.integers(70);
+        o.sd = r.integers(1LL << 30);
+        o.dir = r.sign();
+        o.mid = r.uniform(0.7, 1.3);
+        o.kick = r.sign() * r.uniform(150, 350);
+        o.v0 = -(o.dir > 0 ? r.uniform(0.55, 0.85) : r.uniform(0.1, 0.4));
+        o.hue = 0.5 * M_PI * r.integers(4);
+        o.hd = r.uniform(-1.1, 1.1);
+        o.sk = r.sign() * r.uniform(0.7, 1.3);
+        o.cv = r.uniform(-0.5, 0.5);
+        for (auto& p : o.ph) p = r.uniform(0, TWO_PI);
+        return o;
+    }
+
+    std::mutex spmu;
+    int64_t br_k0 = -1;
+    bool br_cut = false;
+    Over over;
+    std::shared_ptr<OldTape> old, below;
+
+    void splice(int64_t kstart, Rng& r, bool cut, std::shared_ptr<std::atomic<int64_t>> end = nullptr) {
+        Over o = make_over(r.integers(1LL << 30), kstart);
+        o.end = end;
         std::lock_guard<std::mutex> lk(spmu);
-        sp_k0 = kstart;
-        sp_cut = cut;
-        sp_sd = r.integers(1LL << 30);
-        sp_ph = r.uniform(0, TWO_PI);
-        sp_fx = r.sign() * r.uniform(0.012, 0.035);
-        sp_ft = r.sign() * r.uniform(0.05, 0.16);
-        sp_fh = r.sign() * r.uniform(0.3, 0.9);
-        if (a && b) {
-            sp_old[(know - 1) & 1] = a;
-            sp_old[(know - 2) & 1] = b;
+        br_k0 = kstart;
+        br_cut = cut;
+        if (!cut) over = o;
+    }
+
+    bool erased(int64_t k, const Params& Pp, const SpeedGeom& g, double* keep) {
+        int64_t end;
+        {
+            std::lock_guard<std::mutex> lk(spmu);
+            if (!over.end) return false;
+            end = over.end->load();
         }
+        if (k < end) return false;
+        const double x = 33.35 / g.sf * (double)(k - end) / FR - Pp.ov_dist;
+        if (x > 96.3 * 1.02) return false;
+        for (int q = 0; q < NL; q++) keep[q] = smoothstep((x / 96.3 - (q + 0.5) * LINE / SPF) / 0.012 + 0.5);
+        return true;
+    }
+
+    bool leftover(int64_t k, const Params& Pp, const SpeedGeom& g, int lo5, int nd, std::vector<cf>& out) {
+        if (Pp.ov_left <= 0 || !old) return false;
+        Over o;
+        {
+            std::lock_guard<std::mutex> lk(spmu);
+            o = over;
+        }
+        if (o.k0 < 0 || k < o.k0) return false;
+        if (o.end && k >= o.end->load()) return false;
+        constexpr double ERASE_V = 33.35, TRACK = 96.3, CYC = LINE / 40.0, SOFT = 0.012;
+        const double n0 = (double)(k - o.k0);
+        auto wiped = [&](double h) { return (ERASE_V / g.sf * (n0 + h) / FR - Pp.ov_dist) / TRACK; };
+        if (wiped(1.0) > 1.0 + SOFT) return false;
+        PROF(23, "leftover");
+        auto snap = o.end ? below->get(k) : old->get(k - o.lag);
+        const bool flip = !snap;
+        if (!snap && !o.end) snap = old->get(k);
+        if (!snap) return false;
+        static const cf RT[4] = {cf(1, 0), cf(0, 1), cf(-1, 0), cf(0, -1)};
+        const float DEEP = 0.26f;
+        const int64_t kn = (int64_t)std::floor(0.5 * (n0 - 0.02)) - 1;
+        double drum[6];
+        for (int i = 0; i < 6; i++) {
+            Rng r({(int64_t)seed, gen, 4417, o.sd, kn + i});
+            double a = r.normal();
+            drum[i] = 11.5 * Pp.ov_wow * a * std::exp(0.35 * r.normal());
+        }
+        const double BIN = 1.5, SETTLE = 0.075;
+        const int64_t bn = (int64_t)std::floor((n0 - 0.02) / FR / BIN) - 2;
+        double at[5], to[5];
+        for (int i = 0; i < 5; i++) {
+            Rng r({(int64_t)seed, gen, 4418, o.sd, bn + i});
+            at[i] = BIN * (double)(bn + i) + BIN * r.uniform(0.1, 0.6);
+            to[i] = bn + i < 0 ? 0.0 : 170.0 * r.uniform(-1, 1);
+        }
+        auto slip = [&](double t) {
+            double x = to[0];
+            for (int i = 1; i < 5; i++) {
+                double a = (t - at[i]) / SETTLE;
+                if (a > 0) x += (to[i] - to[i - 1]) * (1 - (1 + a) * std::exp(-a));
+            }
+            double c = std::max(0.0, t), w = TWO_PI * 3.54 / g.sf;
+            x += o.kick * std::exp(-c / 0.22) * std::cos(TWO_PI * 1.6 * c + o.ph[0]);
+            x += 6.0 * std::sin(TWO_PI * 1.55 * t + o.ph[1]) + 3.0 * std::sin(w * t + o.ph[2]);
+            return Pp.ov_wow * x;
+        };
+        auto wobble = [&](double x) {
+            int i = std::min(4, std::max(1, (int)std::floor(x) - (int)kn));
+            double t = x - (double)(kn + i), a = drum[i - 1], b = drum[i], c = drum[i + 1], d = drum[std::min(5, i + 2)];
+            return b + 0.5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)));
+        };
+        const int f = (int)(k & 1), sg = f ? 1 : -1;
+        const int64_t p0 = (1 - f) * HALF;
+        const double aH = 1.5 / g.sf, dl = 0.01 * Pp.ov_slip;
+        const double span = (std::max(0.0, Pp.ov_dist) + TRACK) * g.sf / ERASE_V * FR, u0 = -o.dir * o.mid * std::min(0.6, 0.5 * dl * span);
+        out.assign(nd, cf(0, 0));
+        cf ob[LD + 2];
+        int64_t have = INT64_MIN;
+        for (int q = -2; q <= NL; q++) {
+            const double h = (q + 0.5) * LINE / SPF, n = n0 + h, t = n / FR;
+            const double u = u0 + o.dir * dl * n + slip(t) / (aH * LINE);
+            const double ub = u - 2 * std::floor(0.5 * (u + 1)), s = h - 0.5;
+            const double gain = Pp.ov_left * (1 - std::fabs(ub)) * smoothstep((h - wiped(h)) / SOFT + 0.5);
+            if (gain < 1e-4) continue;
+            const double st = o.sk * s * (1 + 0.35 * std::sin(TWO_PI * 0.31 * t + o.ph[3])) + 0.5 * o.cv * (4 * s * s - 1.0 / 3) +
+                              0.06 * std::sin(TWO_PI * (1.7 * h + 0.23 * t) + o.ph[4]) + 0.035 * std::sin(TWO_PI * (3.9 * h - 0.4 * t) + o.ph[5]);
+            const double el = LINE * (o.v0 + aH * (ub - u0)) + Pp.ov_turn * CYC * st + sg * o.hd + wobble(0.5 * n);
+            const double th = o.hue - TWO_PI * el / CYC;
+            const cf z((float)(gain * std::cos(th)), (float)(gain * std::sin(th)));
+            int64_t pn = (int64_t)q * LINE - p0, ln = fdiv(pn, LINE);
+            pn -= ln * LINE;
+            double po = q * (double)LINE - p0 + el;
+            int64_t lo = (int64_t)std::floor(po / LINE);
+            po -= (double)lo * LINE;
+            int m = std::min(LD - 1, (int)(po / D));
+            const cf fr((float)(po / D - m), DEEP);
+            int a = (q * LINE + MARG) / D - lo5;
+            const int b = a + LD;
+            int nn = (int)((LINE - pn + D - 1) / D);
+            while (a < b) {
+                int run = std::min(b - a, std::min(LD - m, nn));
+                if (lo != have) {
+                    OldTape::line(*snap, (int)lo - 6 - f, flip, (float)Pp.ov_col, ob);
+                    have = lo;
+                }
+                const cf zr = z * RT[((sg * (lo - ln)) % 4 + 4) % 4];
+                for (int i = std::max(a, 0); i < std::min(a + run, nd); i++) {
+                    const cf* v = ob + m + (i - a);
+                    out[i] = zr * (v[0] + (v[1] - v[0]) * fr);
+                }
+                a += run;
+                m += run;
+                nn -= run;
+                if (m >= LD) {
+                    m = 0;
+                    lo++;
+                }
+                if (nn <= 0) {
+                    nn = LD;
+                    ln++;
+                }
+            }
+        }
+        return true;
     }
 
     Deck(std::shared_ptr<Tape> tape, Params* P, uint64_t seed, int gen) : tape(std::move(tape)), P(P), seed(seed), gen(gen) {
@@ -1465,17 +1694,10 @@ public:
         tape->effects(k, sg, e, sp, dtau, drops, dphi, nz, xc);
         int64_t spK0;
         bool spCut;
-        double sph, sfx, sft, sfh;
-        std::shared_ptr<const Track> spOld;
         {
             std::lock_guard<std::mutex> lk(spmu);
-            spK0 = sp_k0;
-            sph = sp_ph;
-            sfx = sp_fx;
-            sft = sp_ft;
-            sfh = sp_fh;
-            spCut = sp_cut;
-            spOld = sp_old[k & 1];
+            spK0 = br_k0;
+            spCut = br_cut;
         }
         const int64_t spAge = spK0 >= 0 ? k - spK0 : -1;
         {
@@ -1553,11 +1775,18 @@ public:
         const double ohb = std::min(0.5, 0.45 * sgm.overhang);
         if (sgm.sf > 1)
             for (int q = 0; q < nl; q++) e[q] *= sgm.sf;
+        double keep[NL];
+        const bool gap = erased(k, Pp, sgm, keep);
         for (int q = 0; q < nl; q++) {
             double ae = std::fabs(e[q]);
             a_[q] = clampd(1.0 - ae, 0, 1);
             a2_[q] = clampd(ae - 1.0, 0, 1);
             b_[q] = std::max(ohb * a_[q], clampd(1.0 - std::fabs(ae - 1.0), 0, 1));
+            if (gap) {
+                a_[q] *= keep[q];
+                a2_[q] *= keep[q];
+                b_[q] *= keep[q];
+            }
             spa[q] = std::exp(-4.0 * sp[q]);
             emean += e[q];
             amax = std::max(amax, a_[q]);
@@ -1565,6 +1794,15 @@ public:
             bmax = std::max(bmax, b_[q]);
         }
         int dirn = emean / nl > 0 ? 1 : -1;
+        double blind[NL];
+        {
+            const double nr_ = std::max(0.02, Pp.rf);
+            const double hn_ = 1.25 * Pp.head_noise * (nr_ < 1 ? std::pow(nr_, -2.0) : 1.0);
+            for (int q = 0; q < nl; q++) {
+                const double sig = (a_[q] + a2_[q]) * spa[q] * std::pow(nr_, 0.25), noi = hn_ + Pp.az * std::pow(b_[q], 1.5) * spa[q];
+                blind[q] = noi * noi / (noi * noi + sig * sig + 1e-12);
+            }
+        }
         double aspa[NL], envsum = 0;
         for (int q = 0; q < nl; q++) {
             aspa[q] = a_[q] * spa[q];
@@ -1692,26 +1930,28 @@ public:
             }
         }
         std::shared_ptr<const Track> ca, c2;
+        const int ah = dirn * (int)std::lround(1.5 * LINE / sgm.sf / D) * D, NT = SPF + 2 * MARG;
+        auto beside = [&](int64_t i, int o) { return (size_t)std::min<int64_t>(std::max<int64_t>(i + o, 0), NT - 1); };
         if (bmax > 0.01) {
             ca = tape->track(k + dirn);
             double bb[NL];
             for (int q = 0; q < nl; q++) bb[q] = b_[q] * spa[q] * Pp.adj;
-            const cf* fa = ca->fm.data() + lo;
+            const cf* fa = ca->fm.data();
             auto& Bv = SC.Bv;
             Bv.resize(n);
             interp_fill(bb, (int64_t)lo - MARG, 1, n, Bv.data());
-            for (int i = 0; i < n; i++) r[i] += fa[i] * Bv[i];
+            for (int i = 0; i < n; i++) r[i] += fa[beside(lo + i, ah)] * Bv[i];
         }
         if (a2max > 0) {
             c2 = tape->track(k + 2 * dirn);
             double a2s[NL];
             for (int q = 0; q < nl; q++) a2s[q] = a2_[q] * spa[q];
-            const cf* f2 = c2->fm.data() + lo;
+            const cf* f2 = c2->fm.data();
             for (int i = 0; i < n; i++) {
                 double pos = (double)(lo + i - MARG);
                 float w = (float)interp_lines(a2s, pos);
                 if (amax > 0) w *= std::min(A[i] / std::max((float)interp_lines(aspa, pos), 1e-3f), 1.5f);
-                r[i] += f2[i] * w;
+                r[i] += f2[beside(lo + i, 2 * ah)] * w;
             }
         }
         {
@@ -1797,6 +2037,7 @@ public:
                 float sv = (float)(70.0 + Pp.snow);
                 for (int i = 0; i < n; i++) {
                     float lost = std::min(1.0f, std::max(0.0f, (0.3f - env[i]) / 0.22f));
+                    if (gap) lost *= (float)keep[std::min(NL - 1, std::max(0, (lo + i - MARG) / LINE))];
                     ire[i] = ire[i] * (1 - lost) + sv * lost;
                 }
             }
@@ -1897,6 +2138,10 @@ public:
                     int t0 = std::max(std::max(0, ACT0 - 3 - php), 20 * LINE + 1 - q2);
                     int t1 = std::min(run, ACT0 + ACTW + 4 - php);
                     float* Yp = Y.data() + i;
+                    const float bl = (float)blind[std::min(nl - 1, std::max(0, (int)((irv0 + i) / LINE)))];
+                    if (bl > 0.02f && q2 > 20 * LINE)
+                        for (int t = 0; t < run; t++)
+                            if (t < t0 || t >= t1) Yp[t] += bl * (std::max((Yp[t] - 7.5f) * vc + vb, std::min(Yp[t], 0.0f)) - Yp[t]);
                     for (int t = t0; t < t1; t++) Yp[t] = std::max((Yp[t] - 7.5f) * vc + vb, std::min(Yp[t], 0.0f));
                 }
                 i += run;
@@ -1927,6 +2172,7 @@ public:
                 acb[q] = b_[q] * std::exp(-1.2 * sp[q]) * Pp.adj_c;
             }
             const cf* cu = tr->cu.data() + lo5;
+            const cf* rb = leftover(k, Pp, sgm, lo5, nd, SC.rb) ? SC.rb.data() : nullptr;
             float vs = (float)Pp.v_sat;
             auto& q1 = SC.q1;
             auto& q2 = SC.q2;
@@ -1945,13 +2191,14 @@ public:
                 float rat = Ad / std::max(q2[i], 1e-3f);
                 if (rat < 0.999f) Ac *= std::exp(0.16f * std::log(std::max(1e-4f, rat)));
                 cf v = cu[i] * Ac;
+                if (rb) v += rb[i] * Ac;
                 if (vs != 1.0f && vq > ACT0 - 12) v *= vs;
                 vq += D;
                 if (vq >= LINE) vq -= LINE;
-                if (c2) v += c2->cu[lo5 + i] * (float)interp_lines(ac2, ird);
+                if (c2) v += c2->cu[beside((int64_t)(lo5 + i) * D, 2 * ah) / D] * (float)interp_lines(ac2, ird);
                 if (ca) {
                     float alt = (fdiv((int64_t)ird + MARG, LINE) & 1) ? -1.0f : 1.0f;
-                    v += ca->cu[lo5 + i] * (q3[i] * alt);
+                    v += ca->cu[beside((int64_t)(lo5 + i) * D, ah) / D] * (q3[i] * alt);
                 }
                 c[i] = v;
             }
@@ -1979,35 +2226,6 @@ public:
             }
             gauss1d(cn.data(), cs.data(), nd, 1.3);
             for (int i = 0; i < nd; i++) c[i] += cs[i];
-        }
-        if (!spCut && spAge >= 0 && spAge < 200 && spOld && (int)spOld->cu.size() >= lo5 + nd) {
-            double age = (double)spAge;
-            double fade = std::exp(-age / 42.0) * (age < 3 ? 1.6 : 1.0);
-            double ss = 0;
-            const cf* cu = tr->cu.data() + lo5;
-            for (int i = 0; i < nd; i += 4) ss += std::norm(cu[i]);
-            float rms = (float)std::sqrt(ss / std::max(1, nd / 4));
-            const cf* oc = spOld->cu.data() + lo5;
-            const int per = LINE / D;
-            cf wstep((float)std::cos(TWO_PI * sfh / per), (float)std::sin(TWO_PI * sfh / per));
-            Rng rs({(int64_t)seed, gen, 4411, k & 0x7fffffff});
-            double fl = 0.75 + 0.5 * rs.uniform();
-            for (int q = 0; q < nl; q++) {
-                int i0 = (int)((q * (int64_t)LINE + MARG) / D) - lo5, i1 = i0 + per;
-                i0 = std::max(i0, 0);
-                i1 = std::min(i1, nd);
-                if (i1 <= i0) continue;
-                double v = (double)q / nl;
-                double th = sph + TWO_PI * (sfx * q + sft * age) + 1.7 * std::sin(TWO_PI * (1.3 * v + 0.07 * age) + sph);
-                double patch = 0.5 + 0.5 * std::cos(TWO_PI * (2.2 * v + 0.11 * age) + 2.0 * sph);
-                float g = (float)(fade * fl * (0.25 + 0.75 * patch * patch) * aspa[q]);
-                cf z((float)std::cos(th), (float)std::sin(th));
-                float base = 0.55f * rms * g, mix = 0.9f * g;
-                for (int i = i0; i < i1; i++) {
-                    c[i] += z * (oc[i] * mix + base);
-                    z *= wstep;
-                }
-            }
         }
         {
             double tl[NL], acc = tau[0], phl[NL];
@@ -2043,7 +2261,7 @@ public:
         gauss1d(c.data(), SC.tmp.data(), nd, 0.9);
         c.swap(SC.tmp);
         if (Pp.cbleed > 0) {
-            double pole = std::exp(-1.0 / (2.0 * Pp.cbleed)), vv = 0.8 * std::min(1.0, Pp.cbleed);
+            double pole = std::exp(-1.0 / (7.0 * Pp.cbleed)), vv = 0.8 * std::min(1.0, Pp.cbleed);
             std::complex<double> acc(0, 0);
             std::vector<std::complex<double>> t1(nd);
             for (int i = 0; i < nd; i++) {
@@ -2053,13 +2271,19 @@ public:
             std::vector<std::complex<double>> t2(nd);
             for (int i = 0; i < nd; i++) {
                 t2[i] = (1 - vv) * t1[i] + (i >= LD ? vv * t2[i - LD] : 0.0);
-                c[i] = cf((float)t2[i].real(), (float)t2[i].imag());
+                const int ph1 = (int)((((int64_t)(lo5 + i) * D - MARG - (int64_t)(1 - (k & 1)) * HALF) % LINE + LINE) % LINE);
+                const cf sl((float)t2[i].real(), (float)t2[i].imag());
+                c[i] = ph1 >= ACT0 - 12 ? sl : c[i] + (float)interp_lines(blind, (double)(lo5 + i) * D - MARG) * (sl - c[i]);
             }
         }
         out->env = (float)(envsum / nl);
         out->c.resize(SPFD);
+        const int lp0 = (int)(1 - (k & 1)) * HALF;
         for (int i = 0; i < SPFD; i++) {
-            double xd = (MARG + (double)i * D + tf[(size_t)i * D] - Pp.cdelay) / D - lo5;
+            const int ph1 = (i * D - lp0 + LINE) % LINE;
+            const double near = ph1 < ACT0 - 12 ? 5.5 : std::min(Pp.cdelay, (double)(ph1 - 118));
+            const double lag = near + blind[std::min(nl - 1, i * D / LINE)] * (Pp.cdelay - near);
+            double xd = (MARG + (double)i * D + tf[(size_t)i * D] - lag) / D - lo5;
             int i0 = std::min(std::max((int)xd, 0), nd - 2);
             float fr = (float)(xd - i0);
             out->c[i] = c[i0] * (1 - fr) + c[i0 + 1] * fr;
@@ -2214,8 +2438,9 @@ public:
         }
         while (true) {
             if (!hasT) {
-                if (Hs.empty()) break;
-                T = Hs[0];
+                if (Hs.empty() && scan < b0 + 40 * LINE) break;
+                T = Hs.empty() ? (double)b0 : Hs[0];
+                hlocked = !Hs.empty();
                 hasT = true;
                 lines.push_back({T, lcount++});
                 continue;
@@ -2234,6 +2459,7 @@ public:
                 if (pull && std::fabs(err) < 12) pull = false;
                 double g = hlocked ? (std::fabs(err) < 10 ? P->afc : 2.4 * P->afc) : 0.1;
                 if (fast) g = std::max(g, 0.4);
+                g *= 1 - 0.85 * (1 - afc_ok) * (1 - afc_ok);
                 if (pull)
                     T = nxt + std::max(-9.0, std::min(9.0, 0.5 * err));
                 else
@@ -2257,9 +2483,55 @@ public:
                     hfree = 0.002 * rng.sign() * rng.uniform(0.6, 1.4);
                 }
             }
+            {
+                const bool hit = j < Hs.size() && std::fabs(Hs[j] - nxt) < 12;
+                afc_ok += 0.04 * ((hit ? 1.0 : 0.0) - afc_ok);
+                const double wk = (1 - afc_ok) * (1 - afc_ok);
+                if (integrate(nxt) && wk > 1e-3) T += 0.15 * wk * afc_w * afc_err(T);
+            }
             if (fast) fast--;
             lines.push_back({T, lcount++});
         }
+    }
+
+    static constexpr int FB = LINE / 7;
+
+    bool integrate(double at) {
+        const int64_t a = (int64_t)std::ceil(at / LINE) * LINE - LINE, o = a - b0;
+        if (a <= afc_at || o < 0 || o + LINE > (int64_t)y.size()) return false;
+        afc_at = a;
+        const float* p = y.data() + o;
+        double m = 0, v = 0;
+        for (int i = 0; i < FB; i++) {
+            float t = 0;
+            for (int j = 0; j < 7; j++) t += p[i * 7 + j];
+            t /= 7;
+            m += t;
+            v += t * t;
+            fold[i] += (t - fold[i]) / 60;
+        }
+        m /= FB;
+        afc_var += (std::max(0.0, v / FB - m * m) - afc_var) / 60;
+        double sum = 0, tot = 0, lo = 1e9;
+        for (int i = 0; i < FB; i++) tot += fold[i];
+        for (int i = 0; i < 9; i++) sum += fold[i];
+        for (int i = 0; i < FB; i++) {
+            if (sum < lo) {
+                lo = sum;
+                afc_ph = i * 7.0;
+            }
+            sum += fold[(i + 9) % FB] - fold[i];
+        }
+        const double z = (tot / FB - lo / 9) / (0.04 * std::sqrt(afc_var) + 0.5), z4 = z * z * z * z;
+        afc_w = z4 / (z4 + 625.0);
+        return true;
+    }
+
+    double afc_err(double at) const {
+        double e = std::fmod(afc_ph - at, (double)LINE);
+        if (e < -LINE / 2.0) e += LINE;
+        if (e > LINE / 2.0) e -= LINE;
+        return e;
     }
 
     int parity(double Tv) {
@@ -2354,6 +2626,12 @@ public:
             } else {
                 add_field(nw, f);
             }
+        }
+        if (!hasVs && lcount > 600 && !lines.empty()) {
+            add_field(lines.back().first - SPF, 0);
+            vlocked = false;
+            vgood = 0;
+            vfree = 0.006 * rng.sign() * rng.uniform(0.6, 1.4);
         }
         while (hasVs && !lines.empty()) {
             double pred = vs + SPF * (1.0 + vfree);
@@ -2568,6 +2846,7 @@ public:
         apc_phi = phi;
         acc_g = acc;
         const float k = (float)Pp.knee, satf = (float)Pp.sat, hld = (float)Pp.hl_desat;
+        const float tc = (float)std::cos(Pp.v_tint * M_PI / 180), ts = (float)std::sin(Pp.v_tint * M_PI / 180);
         for (int q = 0; q < n; q++) {
             uint8_t* fr = &fb[(size_t)rows[q] * W * 3];
             const float* yr = &Y[(size_t)q * W];
@@ -2582,8 +2861,8 @@ public:
                 float sd = (yy - 0.72f) * (1.0f / 0.3f);
                 sd = sd < 0 ? 0.0f : (sd > 1 ? 1.0f : sd);
                 float cg = satf * (1 - hld * (sd * sd * (3 - 2 * sd)));
-                float U = crr[x] / 92.5f * cg - (float)Pp.warm;
-                float V = cri[x] / 92.5f * cg + 0.3f * (float)Pp.warm;
+                float U = (crr[x] * tc - cri[x] * ts) / 92.5f * cg - (float)Pp.warm;
+                float V = (cri[x] * tc + crr[x] * ts) / 92.5f * cg + 0.3f * (float)Pp.warm;
                 float R = yy + V / 0.877f, B = yy + U / 0.492f;
                 float G = (yy - .299f * R - .114f * B) / .587f;
                 fr[x * 3] = (uint8_t)(std::min(1.0f, std::max(0.0f, B)) * 255.0f + 0.5f);
@@ -2643,6 +2922,8 @@ public:
     double acc_g = 1.0, clamp = 0.0;
     int fast = 0;
     bool pull = false;
+    double fold[LINE / 7] = {0}, afc_var = 0, afc_ph = 0, afc_w = 0, afc_ok = 1;
+    int64_t afc_at = -1;
     double tip = -40.0;
     std::vector<uint8_t> fb;
     std::vector<float> gw, dY, dCr, dCi;
@@ -2661,31 +2942,16 @@ public:
     }
 };
 
-struct PresetDef {
-    const char* name;
-    std::vector<std::pair<const char*, double>> kv;
-};
-const std::vector<PresetDef>& presets() {
-    static const std::vector<PresetDef> p = {
-        {"tape 5 - clean", {}},
-        {"tape 3 - good", {{"head_noise", 0.026}, {"track", 0.06}, {"drop_rate", 0.006}, {"chroma_noise", 1.1}, {"contrast", 1.18}, {"bright", 0.0}, {"r_drop", 0.5}}},
-        {"tape 2 - ok", {{"head_noise", 0.03}, {"track", 0.08}, {"track_wander", 0.05}, {"drop_rate", 0.01}, {"chroma_noise", 1.3}, {"hue_jit", 0.05}, {"jitter", 0.14}, {"r_drop", 1.5}, {"r_mistrack", 0.6}}},
-        {"tape 7 - tired", {{"head_noise", 0.034}, {"track", 0.12}, {"track_wander", 0.07}, {"drop_rate", 0.02}, {"chroma_noise", 1.6}, {"hue_jit", 0.06}, {"jitter", 0.18}, {"sharp", 0.65}, {"r_drop", 4.0}, {"r_crease", 1.0}, {"r_mistrack", 1.0}, {"r_smear", 0.3}}},
-        {"tape 1 - stretched (smears)", {{"head_noise", 0.03}, {"track", 0.10}, {"track_wander", 0.06}, {"drop_rate", 0.015}, {"chroma_noise", 1.4}, {"hue_jit", 0.06}, {"jitter", 0.18}, {"contrast", 1.15}, {"bright", 0.02}, {"sat", 1.05}, {"r_smear", 2.5}, {"r_crease", 1.0}, {"r_drop", 2.0}}},
-        {"tape 6 - chewed (mistracks)", {{"head_noise", 0.036}, {"track", 0.16}, {"track_wander", 0.10}, {"track_curve", 0.15}, {"drop_rate", 0.03}, {"chroma_noise", 1.7}, {"hue_jit", 0.07}, {"jitter", 0.22}, {"r_drop", 4.0}, {"r_crease", 2.0}, {"r_mistrack", 3.0}, {"r_smear", 0.8}}},
-    };
-    return p;
-}
-
 }
 
 #define VCR_FIELDS(X)                                                                                                   \
     X(head_noise) X(grain) X(adj) X(adj_c) X(az) X(track) X(track_wander) X(track_curve) X(drop_rate) X(drop_len_lo)    \
     X(drop_len_hi) X(jitter) X(hs_skew) X(hs_pos) X(hs_gap) X(wear) X(cbleed) X(rec_mhz) X(luma_mhz) X(white_clip)     \
     X(nr) X(sharp) X(doc) X(doc_max) X(snow) X(ripple) X(chroma_noise) X(hue_jit) X(follow) X(cdelay) X(afc) X(kill)    \
-    X(apc) X(contrast) X(bright) X(knee) X(sat) X(warm) X(hl_desat) X(r_smear) X(r_crease) X(r_drop) X(r_mistrack)       \
-    X(r_roll) X(sm_bend) X(sm_trail) X(hmatch) X(clog) X(sm_snow) X(sm_size) X(csnow) X(tbc) X(rf) X(cr_white)          \
-    X(cr_snow) X(cr_size) X(v_con) X(v_bri) X(v_sat) X(a_rip) X(a_hiss) X(a_wow) X(a_muffle) X(a_drive) X(nlemph) X(ynr) X(autotrack) X(sn_grain) X(comp_in) X(tv_dec) X(tape_speed) X(heads) \
+    X(apc) X(contrast) X(bright) X(knee) X(sat) X(warm) X(hl_desat) \
+    X(sm_bend) X(sm_trail) X(hmatch) X(clog) X(sm_snow) X(sm_size) X(sm_white) X(csnow) X(tbc) X(rf) X(cr_white)          \
+    X(cr_snow) X(cr_size) X(v_con) X(v_bri) X(v_sat) X(v_tint) X(a_rip) X(a_hiss) X(a_wow) X(a_muffle) X(a_drive) X(nlemph) X(ynr) X(autotrack) X(sn_grain) X(comp_in) X(tv_dec) X(tape_speed) X(heads) \
+    X(ov_left) X(ov_col) X(ov_slip) X(ov_wow) X(ov_turn) X(ov_dist)                                          \
     X(pc1) X(pc1_y) X(pc1_size) X(pc1_white) X(pc1_snow) X(pc1_speed) X(pc2) X(pc2_y) X(pc2_size) X(pc2_white) X(pc2_snow) X(pc2_speed) X(pc3) X(pc3_y) X(pc3_size) X(pc3_white) X(pc3_snow) X(pc3_speed) X(pc4) X(pc4_y) X(pc4_size) X(pc4_white) X(pc4_snow) X(pc4_speed) X(pc5) X(pc5_y) X(pc5_size) X(pc5_white) X(pc5_snow) X(pc5_speed)
 
 SpeedGeom speed_geom(const Params& P) {
@@ -2735,31 +3001,184 @@ std::vector<std::string> Params::keys() {
     return k;
 }
 
-std::vector<std::string> preset_names() {
-    std::vector<std::string> v;
-    for (auto& p : presets()) v.push_back(p.name);
-    return v;
-}
+std::vector<std::pair<std::string, double>> DPSP::roll() {
+    static const std::vector<std::vector<std::pair<std::string, double>>> presets = {
+        {{"head_noise", 0.011001755}, {"track", 0.044482539}, {"hs_pos", 2.0052722}, {"hs_gap", 178.00232},
+         {"hs_skew", 39.13972}, {"wear", 0}, {"drop_rate", 0.15724367}, {"jitter", 0.091040447},
+         {"chroma_noise", 4.6065237}, {"cbleed", 1}, {"cdelay", -22.975834}, {"sharp", 1.008}, {"tape_speed", 0},
+         {"heads", 4}, {"doc", 0.15}, {"doc_max", 9.4498284}, {"snow", 147.29624}, {"sm_bend", 1.656411},
+         {"sm_trail", 1.0826877}, {"nr", 0.95242222}, {"luma_mhz", 3.2439774}, {"afc", 0.048027337}, {"kill", 3},
+         {"adj", 0.10325289}, {"hmatch", 0.1177899}, {"clog", 0.16471294}, {"nlemph", 0.57790401}, {"ynr", 0},
+         {"autotrack", 0}, {"sm_snow", 0.73696614}, {"sm_size", 2.944706}, {"sm_white", 0.84261437},
+         {"csnow", 0.28924297}, {"rf", 1}, {"tbc", 0}, {"cr_white", 1}, {"cr_snow", 0}, {"cr_size", 1},
+         {"v_con", 0.93662927}, {"v_bri", -0.02160646}, {"v_sat", 0.98213571}, {"v_tint", 13.160993},
+         {"sn_grain", 0.54080268}, {"comp_in", 1}, {"tv_dec", 1}, {"a_rip", 0.16009988}, {"a_hiss", 1.7293251},
+         {"a_wow", 0.54045894}, {"a_muffle", 0.1238734}, {"a_drive", 1.3540913}},
+        {{"head_noise", 0.05856}, {"track", -0.029879122}, {"hs_pos", 3.24}, {"hs_gap", 147.6},
+         {"hs_skew", 139.08064}, {"wear", 0}, {"drop_rate", 0.040487958}, {"jitter", 0.28605597},
+         {"chroma_noise", 4.7135396}, {"cbleed", 0.20245766}, {"cdelay", -2.28}, {"sharp", 0.32634138},
+         {"tape_speed", 0}, {"heads", 4}, {"doc", 0.15}, {"doc_max", 8.1849074}, {"snow", 148.20612},
+         {"sm_bend", 0.64692068}, {"sm_trail", 2.1060567}, {"nr", 9.9561118}, {"luma_mhz", 1.4342343},
+         {"afc", 0.032602085}, {"kill", 3}, {"adj", 0.17634529}, {"hmatch", 0.027738234}, {"clog", 0.31553598},
+         {"nlemph", 1.2855381}, {"ynr", 0}, {"autotrack", 0}, {"sm_snow", 0.47536237}, {"sm_size", 4.3915184},
+         {"sm_white", 0.59149355}, {"csnow", 0}, {"rf", 1.0576}, {"tbc", 0.644}, {"cr_white", 0.448},
+         {"cr_snow", 0.676}, {"cr_size", 4.1532}, {"v_con", 0.81}, {"v_bri", 0.096}, {"v_sat", 1.212},
+         {"v_tint", 8.6001538}, {"sn_grain", 0.508}, {"comp_in", 1}, {"tv_dec", 2}, {"a_rip", 0.11813196},
+         {"a_hiss", 1.2023001}, {"a_wow", 2.1588961}, {"a_muffle", 0.19948486}, {"a_drive", 1.4022364}},
+        {{"head_noise", 0.018190137}, {"track", -0.032031366}, {"hs_pos", 3.6}, {"hs_gap", 45.208809},
+         {"hs_skew", 30.6}, {"wear", 0}, {"drop_rate", 0.24956283}, {"jitter", 0}, {"chroma_noise", 1.2922507},
+         {"cbleed", 0}, {"cdelay", 19.32}, {"sharp", 0}, {"tape_speed", 0}, {"heads", 2}, {"doc", 0.2472},
+         {"doc_max", 7.9603082}, {"snow", 125.84}, {"sm_bend", 2.184}, {"sm_trail", 1.656}, {"nr", 0},
+         {"luma_mhz", 1}, {"afc", 0.14536}, {"kill", 3}, {"adj", 0.086616319}, {"hmatch", 0.10752903},
+         {"clog", 0.16664876}, {"nlemph", 0.204}, {"ynr", 0}, {"autotrack", 0}, {"sm_snow", 1}, {"sm_size", 3.1044},
+         {"sm_white", 0.832}, {"csnow", 0.42103686}, {"rf", 1}, {"tbc", 1}, {"cr_white", 0.776}, {"cr_snow", 0.576},
+         {"cr_size", 3.2412}, {"v_con", 1.2373223}, {"v_bri", 0.076}, {"v_sat", 1.236}, {"v_tint", 29.16},
+         {"sn_grain", 0.364}, {"comp_in", 1}, {"tv_dec", 1}, {"a_rip", 0.062233528}, {"a_hiss", 0.65730245},
+         {"a_wow", 1.81296}, {"a_muffle", 0.21321245}, {"a_drive", 1.7824362}},
+        {{"head_noise", 0.01633866}, {"track", 0.024481046}, {"hs_pos", 1.1818723}, {"hs_gap", 86.413303},
+         {"hs_skew", 50.355281}, {"wear", 0}, {"drop_rate", 0.11700373}, {"jitter", 0.656}, {"chroma_noise", 1.4},
+         {"cbleed", 0.244}, {"cdelay", -2.64}, {"sharp", 1.26}, {"tape_speed", 1}, {"heads", 4}, {"doc", 0.15},
+         {"doc_max", 15.986363}, {"snow", 175.59567}, {"sm_bend", 1.7829943}, {"sm_trail", 1.7355967},
+         {"nr", 2.169404}, {"luma_mhz", 3.1195474}, {"afc", 0.033871357}, {"kill", 3}, {"adj", 0.17375723},
+         {"hmatch", 0.18962362}, {"clog", 0.26262287}, {"nlemph", 1.0868006}, {"ynr", 0}, {"autotrack", 0},
+         {"sm_snow", 0.212}, {"sm_size", 3.1666362}, {"sm_white", 0.61903755}, {"csnow", 0.47835567}, {"rf", 1},
+         {"tbc", 0.256}, {"cr_white", 1}, {"cr_snow", 0}, {"cr_size", 2.6256}, {"v_con", 1.19}, {"v_bri", -0.028},
+         {"v_sat", 1.164}, {"v_tint", -3.6}, {"sn_grain", 0.60326103}, {"comp_in", 1}, {"tv_dec", 2},
+         {"a_rip", 0.17810378}, {"a_hiss", 0.68013741}, {"a_wow", 2.6659208}, {"a_muffle", 0.009087413},
+         {"a_drive", 0.84532734}}};
+    static std::atomic<int64_t> n{0};
+    Rng r({(int64_t)std::chrono::system_clock::now().time_since_epoch().count(), n++, 1987});
+    return presets[(size_t)r.integers((int64_t)presets.size())];
 
-std::string find_preset(const std::string& name) {
-    auto lower = [](std::string s) {
-        for (auto& ch : s) ch = (char)std::tolower((unsigned char)ch);
-        return s;
-    };
-    for (auto& p : presets())
-        if (name == p.name) return p.name;
-    for (auto& p : presets())
-        if (lower(p.name).rfind(lower(name), 0) == 0) return p.name;
-    return presets()[0].name;
-}
-
-Params make_params(const std::string& preset) {
-    Params P;
-    std::string k = find_preset(preset);
-    for (auto& p : presets())
-        if (k == p.name)
-            for (auto& kv : p.kv) P.set(kv.first, kv.second);
-    return P;
+    // static std::atomic<int64_t> n{0};
+    // Rng r({(int64_t)std::chrono::system_clock::now().time_since_epoch().count(), n++, 1987});
+    // std::vector<std::pair<std::string, double>> out;
+    // auto put = [&](const char* k, double v) {
+    //     for (auto& o : out)
+    //         if (o.first == k) {
+    //             o.second = v;
+    //             return;
+    //         }
+    //     out.push_back({k, v});
+    // };
+    // auto any = [&](const char* k, double a, double b) { put(k, r.uniform(a, b)); };
+    //
+    // any("head_noise", 0.006, 0.02);
+    // any("track", -0.1, 0.12);
+    // any("hs_pos", 0.3, 3);
+    // any("hs_gap", 40, 420);
+    // any("hs_skew", 8, 55);
+    // put("wear", 0);
+    // any("drop_rate", 0.002, 0.3);
+    // any("jitter", 0.05, 0.3);
+    // any("chroma_noise", 0.6, 2.2);
+    // any("cbleed", 0, 0.3);
+    // any("cdelay", 0, 13);
+    // any("sharp", 1, 2.3);
+    // put("doc", 0.15);
+    // any("doc_max", 6, 16);
+    // any("snow", 110, 190);
+    // any("sm_bend", 0.4, 2.2);
+    // any("sm_trail", 0.4, 2.2);
+    // any("nr", 0.8, 4);
+    // any("luma_mhz", 1.8, 2.8);
+    // any("afc", 0.025, 0.09);
+    // put("kill", 3);
+    // any("adj", 0.05, 0.25);
+    // any("hmatch", 0.01, 0.2);
+    // any("clog", 0, 0.45);
+    // any("sm_snow", 0.45, 0.95);
+    // any("sm_size", 1.5, 5);
+    // any("sm_white", 0.4, 1.3);
+    // any("csnow", 0.1, 0.65);
+    // put("rf", 1);
+    // put("tbc", 0);
+    // // any("cr_white", 0.25, 0.7);
+    // // any("cr_snow", 0.42, 0.9);
+    // // any("cr_size", 1.5, 5.5);
+    // any("sn_grain", 0.35, 0.7);
+    // any("nlemph", 0.4, 1.5);
+    // any("a_rip", 0.03, 0.35);
+    // any("a_hiss", 0.3, 2.6);
+    // any("a_wow", 0.3, 3);
+    // any("a_muffle", 0, 0.35);
+    // any("a_drive", 0.7, 2);
+    //
+    // const double con = r.uniform(0.82, 1.5);
+    // put("v_con", con);
+    // put("v_bri", r.uniform(-0.09, 0.07) - 0.08 * (con - 1.1));
+    // put("v_sat", 0.7 * std::pow(3.2, r.uniform()));
+    // any("v_tint", -16, 16);
+    // put("tv_dec", (double)r.integers(3));
+    //
+    // const int64_t speed = r.uniform() < 0.4 ? 1 + r.integers(2) : 0;
+    // put("tape_speed", (double)speed);
+    // if (speed) any("track", -0.04, 0.05);
+    // put("heads", r.uniform() < 0.35 ? 2 : 4);
+    //
+    // int deck[11];
+    // for (int i = 0; i < 11; i++) deck[i] = i;
+    // for (int i = 10; i > 0; i--) std::swap(deck[i], deck[r.integers(i + 1)]);
+    // int faults = 2 + (int)r.integers(3);
+    // bool rough = false;
+    // for (int i = 0; i < 11 && faults > 0; i++) {
+    //     const int d = deck[i];
+    //     if (d == 0 || d == 5 || d == 8 || d == 9) {
+    //         if (rough) continue;
+    //         rough = true;
+    //     }
+    //     faults--;
+    //     switch (d) {
+    //         case 0: {
+    //             const double q = speed ? 0.6 : 1.0;
+    //             const int64_t w = speed ? 2 * r.integers(2) : r.integers(3);
+    //             if (w == 0) put("head_noise", q * r.uniform(0.028, 0.05));
+    //             if (w == 1) put("track", r.sign() * r.uniform(0.2, 0.35));
+    //             if (w == 2) put("rf", r.uniform(0.6, 0.72) + (speed ? 0.14 : 0));
+    //             break;
+    //         }
+    //         case 1:
+    //             any("sharp", 0.1, 0.6);
+    //             any("luma_mhz", 1.2, 1.6);
+    //             any("nr", 4, 10);
+    //             break;
+    //         case 2:
+    //             any("sharp", 2.6, 3);
+    //             any("luma_mhz", 2.6, 3.3);
+    //             break;
+    //         case 3:
+    //             any("cbleed", 0.55, 1);
+    //             break;
+    //         case 4:
+    //             put("cdelay", r.uniform() < 0.75 ? r.uniform(20, 42) : r.uniform(-24, -12));
+    //             break;
+    //         case 5:
+    //             any("chroma_noise", 2.6, speed ? 3.6 : 5.5);
+    //             break;
+    //         case 6:
+    //             any("jitter", 0.55, 1.4);
+    //             break;
+    //         case 7:
+    //             any("hs_gap", 420, 900);
+    //             any("hs_skew", 60, 140);
+    //             break;
+    //         case 8:
+    //             put(r.uniform() < 0.5 ? "wear" : "clog", r.uniform(0.7, 0.92));
+    //             break;
+    //         case 9:
+    //             any("drop_rate", 1, 5);
+    //             break;
+    //         case 10:
+    //             faults++;
+    //             // any("pc1", 0.45, 0.9);
+    //             // put("pc1_y", r.uniform() < 0.7 ? r.uniform(0.84, 0.97) : r.uniform(0.07, 0.16));
+    //             // any("pc1_size", 0.6, 2);
+    //             // any("pc1_white", 0.25, 0.7);
+    //             // any("pc1_snow", 0.42, 0.9);
+    //             break;
+    //     }
+    // }
+    // return out;
 }
 
 struct Engine::Impl {
@@ -2772,6 +3191,15 @@ struct Engine::Impl {
     std::shared_ptr<Deck> deck;
     std::vector<std::shared_ptr<Deck>> decks;
     std::unique_ptr<TV> tv;
+    std::shared_ptr<OldTape> old = std::make_shared<OldTape>(), below = std::make_shared<OldTape>();
+    struct Take {
+        std::shared_ptr<FrameSource> s;
+        int64_t j0;
+        std::shared_ptr<std::atomic<int64_t>> end;
+    };
+    std::vector<Take> takes;
+    std::vector<std::shared_ptr<FrameSource>> pending;
+    mutable std::mutex tmu;
     int64_t k = 0;
     int pref = std::max(AHEAD, std::min(4, (int)std::thread::hardware_concurrency() - 1));
     std::map<int64_t, std::future<std::shared_ptr<const Chunk>>> fut;
@@ -2779,10 +3207,34 @@ struct Engine::Impl {
     std::vector<std::pair<std::string, int>> q;
     std::unique_ptr<Pool> pool;
 
-    Impl(std::shared_ptr<FrameSource> s, const std::string& preset, int gen, uint64_t seed_)
-        : src(std::move(s)), P(make_params(preset)), seed(seed_), rng({(int64_t)seed_ + 5}) {
+    Impl(std::shared_ptr<FrameSource> s, int gen, uint64_t seed_)
+        : src(std::move(s)), seed(seed_), rng({(int64_t)seed_ + 5}) {
         build(gen);
         tv.reset(new TV(&P));
+    }
+
+    std::shared_ptr<const std::vector<uint8_t>> on_tape(int64_t j) {
+        std::vector<Take> ts;
+        {
+            std::lock_guard<std::mutex> lk(tmu);
+            ts = takes;
+        }
+        auto top = src->frame_for_field(j);
+        const int64_t n = src->length();
+        bool any = n < 0 || j < n;
+        std::shared_ptr<const std::vector<uint8_t>> under;
+        for (auto& t : ts) {
+            if (j < t.j0) continue;
+            auto f = t.s->frame_for_field(j - t.j0);
+            const int64_t m = t.s->length();
+            if (m >= 0) t.end->store(t.j0 + m);
+            if (m >= 0 && j - t.j0 >= m) continue;
+            under = any ? top : nullptr;
+            top = f;
+            any = true;
+        }
+        if (under) below->put_rgb(*under, j);
+        return top;
     }
 
     void build(int g) {
@@ -2796,12 +3248,12 @@ struct Engine::Impl {
             old_events = tape->events;
             manual = deck->manual;
         }
-        auto srcp = src;
         auto st = std::make_shared<Stream>(
-            [srcp, this](int64_t j) -> std::shared_ptr<const Chunk> {
-                auto fr = srcp->frame_for_field(j);
+            [this](int64_t j) -> std::shared_ptr<const Chunk> {
+                auto fr = on_tape(j);
                 auto ch = encode_field(*fr, (int)(j & 1), j);
                 composite_path(ch->y, ch->c, j * (int64_t)SPF, false, (float)std::min(1.0, P.comp_in), 5.4, 2.0, nullptr);
+                old->put(ch->c, j);
                 return ch;
             },
             0);
@@ -2812,6 +3264,8 @@ struct Engine::Impl {
             tp = std::make_shared<Tape>(st, &P, seed, gg);
             tp->last = gg == gen_;
             dk = std::make_shared<Deck>(tp, &P, seed, gg);
+            dk->old = old;
+            dk->below = below;
             decks.push_back(dk);
             Deck* raw = dk.get();
             Params* pp = &P;
@@ -2837,13 +3291,28 @@ struct Engine::Impl {
             std::lock_guard<std::mutex> lk(qmu);
             qq.swap(q);
         }
+        std::vector<std::shared_ptr<FrameSource>> pd;
+        {
+            std::lock_guard<std::mutex> lk(tmu);
+            pd.swap(pending);
+        }
+        for (auto& s : pd) {
+            const int64_t j0 = (k + pref + 3 + 2 * gen_) & ~(int64_t)1;
+            auto end = std::make_shared<std::atomic<int64_t>>(INT64_MAX);
+            {
+                std::lock_guard<std::mutex> lk(tmu);
+                takes.push_back({s, j0, end});
+            }
+            deck->splice(j0, rng, false, end);
+            if (rough && sk.uniform() < 0.3) tape->add_event("mistrack", j0, sk, true);
+        }
         for (auto& it : qq) {
             if (it.first == "gen") {
                 if (it.second != gen_) build(it.second);
             } else if (it.first == "roll") {
                 tv->start_roll(rng);
-            } else if (it.first == "splice" || it.first == "cut") {
-                deck->splice(k, k + pref + 2, rng, it.first == "cut");
+            } else if (it.first == "splice" || it.first == "over" || it.first == "cut") {
+                deck->splice(k + pref + 2, rng, it.first == "cut");
             } else if (it.first == "track+") {
                 deck->manual += 0.05;
             } else if (it.first == "track-") {
@@ -2852,14 +3321,6 @@ struct Engine::Impl {
                 tape->add_event(it.first, k + pref + 2 + rng.integers(3), rng);
             }
         }
-    }
-
-    void autoev() {
-        double per = 1.0 / (60 * 2 * FPS);
-        const std::pair<const char*, double> rates[4] = {{"smear", P.r_smear}, {"crease", P.r_crease}, {"dropouts", P.r_drop}, {"mistrack", P.r_mistrack}};
-        for (auto& kr : rates)
-            if (kr.second > 0 && rng.uniform() < kr.second * per) tape->add_event(kr.first, k + pref + 2, rng);
-        if (P.r_roll > 0 && rng.uniform() < P.r_roll * per) tv->start_roll(rng);
     }
 
     void field() {
@@ -2900,6 +3361,7 @@ struct Engine::Impl {
         fc.insert(fc.end(), nx->c.begin(), nx->c.begin() + head / D);
         (void)n;
         nonfinite_ += scrub(fy.data(), fy.size()) + scrub((float*)fc.data(), fc.size() * 2);
+        if (overlay) overlay->pass(fy, fc, k * (int64_t)SPF - HSW + off, P.track + dk->manual, sv_pos);
         double es = 0;
         for (size_t i = 0; i < fy.size(); i += 997) es += fy[i];
         last_lvl_ = es / std::max<size_t>(1, fy.size() / 997);
@@ -2917,10 +3379,66 @@ struct Engine::Impl {
         k++;
     }
 
+    std::shared_ptr<Overlay> overlay;
     double sv_pos = 0, sv_dir = 1, sv_prev = -1, sv_acc = 0;
     int sv_n = 0, sv_hold = 0;
 
+    bool seek = false, rough = false;
+    Rng sk{{(int64_t)std::chrono::system_clock::now().time_since_epoch().count(), 733}};
+    int64_t sk_n = 0, sk_at = 0, sk_t0 = 0, sk_t1 = 0;
+    int sk_left = 0;
+    bool sk_done = false;
+    double sk_pos = 0, sk_sum = 0, sk_best = -1, sk_best_pos = 0;
+    int sk_cnt = 0;
+
+    bool hunt(float env) {
+        if (!seek || P.autotrack <= 0) {
+            sk_n = sk_at = 0;
+            sk_done = false;
+            return false;
+        }
+        if (sk_done) return false;
+        const double knob = P.track + deck->manual;
+        if (sk_at == 0) {
+            sk_at = (int64_t)(sk.uniform(3, 7) * FR);
+            sk_left = 4 + (int)sk.integers(4);
+            sk_t1 = 0;
+            sk_best = -1;
+            sk_pos = knob - sv_pos;
+        }
+        if (++sk_n < sk_at) return false;
+        if (sk_n >= sk_t1) {
+            if (sk_cnt > 0 && sk_sum / sk_cnt > sk_best) {
+                sk_best = sk_sum / sk_cnt;
+                sk_best_pos = sk_pos;
+            }
+            sk_sum = sk_cnt = 0;
+            if (sk_t1 > 0) sk_left--;
+            if ((sk_left <= 0 && sk_best > 0.75) || sk_left < -12) {
+                sv_pos = knob - sk_best_pos;
+                sv_prev = -1;
+                sv_acc = 0;
+                sv_n = 0;
+                sv_hold = 30;
+                sk_done = true;
+                return true;
+            }
+            double p = sk_pos;
+            while (std::fabs(p - sk_pos) < 0.15) p = sk.uniform(-0.65, 0.65);
+            sk_pos = p;
+            sk_t0 = sk_n;
+            sk_t1 = sk_n + (int64_t)((sk.uniform() < 0.5 ? 0.6 : 0.9) * FR);
+        }
+        sv_pos += 0.35 * (knob - sk_pos - sv_pos);
+        if (env >= 0 && sk_n - sk_t0 > 24) {
+            sk_sum += env;
+            sk_cnt++;
+        }
+        return true;
+    }
+
     void servo(float env) {
+        if (hunt(env)) return;
         double g = P.autotrack;
         if (g <= 0) {
             sv_pos *= 0.9;
@@ -2942,6 +3460,7 @@ struct Engine::Impl {
         }
         if (sv_prev >= 0 && m < sv_prev - 0.002) sv_dir = -sv_dir;
         double step = g * (0.012 + 0.09 * std::max(0.0, 0.85 - m));
+        step *= std::min(1.0, 8.0 * std::max(0.0, 1.0 - m)) * std::min(1.0, 8.0 * std::max(0.0, 1.0 - m));
         sv_prev = m;
         sv_pos = std::max(-1.5, std::min(1.5, sv_pos + sv_dir * step));
         if (m > 0.9) sv_hold = 3;
@@ -2972,13 +3491,14 @@ struct Engine::Impl {
 
 };
 
-Engine::Engine(std::shared_ptr<FrameSource> src, const std::string& preset, int gen, uint64_t seed, int preroll)
-    : d(new Impl(std::move(src), preset, gen, seed)) {
+Engine::Engine(std::shared_ptr<FrameSource> src, int gen, uint64_t seed, int preroll)
+    : d(new Impl(std::move(src), gen, seed)) {
     prime(preroll);
 }
 
 void Engine::prime(int preroll) {
     if (preroll <= 0 || d->k != 0 || d->tv_pos != 0) return;
+    if (d->rough) d->tape->add_event("mistrack", -preroll, d->sk, true);
     d->k = -preroll;
     while (d->k < 0) d->field();
 }
@@ -2993,6 +3513,30 @@ void Engine::event(const std::string& kind) {
     std::lock_guard<std::mutex> lk(d->qmu);
     d->q.push_back({kind, 0});
 }
+
+void Engine::record_over(std::shared_ptr<FrameSource> s) {
+    std::lock_guard<std::mutex> lk(d->tmu);
+    d->pending.push_back(std::move(s));
+}
+
+std::vector<int64_t> Engine::overs() const {
+    std::lock_guard<std::mutex> lk(d->tmu);
+    std::vector<int64_t> v;
+    for (auto& t : d->takes) v.push_back(t.j0);
+    return v;
+}
+
+int64_t Engine::over_end() const {
+    std::lock_guard<std::mutex> lk(d->tmu);
+    if (d->takes.empty()) return -1;
+    const int64_t e = d->takes.back().end->load();
+    return e == INT64_MAX ? -1 : e;
+}
+
+void Engine::set_overlay(std::shared_ptr<Overlay> o) { d->overlay = std::move(o); }
+
+void Engine::set_rough_start(bool on) { d->rough = on; }
+void Engine::set_seek(bool on) { d->seek = on; }
 
 void Engine::set_gen(int g) {
     std::lock_guard<std::mutex> lk(d->qmu);
@@ -3027,6 +3571,7 @@ std::vector<AudioEvent> Engine::audio_events() {
         a.amp = e.amp;
         a.rate = e.rate;
         a.peak = e.peak;
+        a.from = e.from;
         out.push_back(a);
     }
     return out;
@@ -3034,9 +3579,7 @@ std::vector<AudioEvent> Engine::audio_events() {
 
 const std::vector<uint8_t>& Engine::next_frame() {
     d->apply();
-    d->autoev();
     d->field();
-    d->autoev();
     d->field();
     return d->tv->frame();
 }

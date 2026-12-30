@@ -38,29 +38,41 @@ final class Renderer {
 
     private final Context ctx;
     private final Uri src;
-    private final String preset;
     private final int gen;
     private final Map<String, Double> tweaks;
     private final boolean vcrAudio, deint, fit;
     private volatile boolean cancel;
+    volatile boolean hold;
+    private final Uri over;
+    private final double overSec;
+    private final java.util.concurrent.ConcurrentLinkedQueue<Uri> asked = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final List<Take> takes = new java.util.concurrent.CopyOnWriteArrayList<>();
     volatile long handle;
 
-    Renderer(Context ctx, Uri src, String preset, int gen, Map<String, Double> tweaks, boolean vcrAudio, boolean deint, boolean fit) {
+    Renderer(Context ctx, Uri src, int gen, Map<String, Double> tweaks, boolean vcrAudio, boolean deint, boolean fit, Uri over, double overSec) {
         this.ctx = ctx;
         this.src = src;
-        this.preset = preset;
         this.gen = gen;
         this.tweaks = tweaks;
         this.vcrAudio = vcrAudio;
         this.deint = deint;
         this.fit = fit;
+        this.over = over;
+        this.overSec = overSec;
+    }
+
+    void recordOver(Uri u) {
+        asked.add(u);
     }
 
     void cancel() {
         cancel = true;
         synchronized (MainActivity.HL) {
             long h = handle;
-            if (h != 0) Native.closeSource(h);
+            if (h != 0) {
+                Native.closeSource(h);
+                for (Take t : takes) t.close();
+            }
         }
     }
 
@@ -72,17 +84,33 @@ final class Renderer {
         try {
             dec = new VideoDecoder(ctx, src, false, h, fit);
             dec.start();
-            Native.start(h, preset, gen, 1, tweaks);
+            Native.start(h, gen, 1, tweaks);
             for (Map.Entry<String, Double> e : tweaks.entrySet()) Native.setParam(h, e.getKey(), e.getValue());
             int nframes = (int) Math.ceil(dec.durationSec * FPS);
             if (nframes <= 0) nframes = 1;
-            encodeVideo(h, nframes, tmp, l);
+            final double length = encodeVideo(h, nframes, tmp, l) / FPS;
             if (cancel) return null;
             float[] audio = null;
-            if (vcrAudio) {
+            if (vcrAudio || !takes.isEmpty()) {
                 l.progress("decoding audio", 0, null);
-                float[] x = decodeAudio48kMono();
-                if (x != null && x.length > 4800) {
+                float[] x = decodeAudio48kMono(src);
+                boolean sound = x != null;
+                float[][] add = new float[takes.size()][];
+                for (int i = 0; i < add.length; i++) {
+                    add[i] = decodeAudio48kMono(takes.get(i).uri);
+                    sound |= add[i] != null;
+                }
+                if (sound && add.length > 0) {
+                    x = java.util.Arrays.copyOf(x != null ? x : new float[0], (int) (length * 48000));
+                    for (int i = 0; i < add.length; i++) {
+                        long j0 = Native.overStart(h, i);
+                        if (j0 >= 0) x = Native.overAudio(h, x, add[i], j0 / (2 * FPS), takes.get(i).durationSec);
+                    }
+                    x = java.util.Arrays.copyOf(x, (int) (length * 48000));
+                }
+                if (x != null && !vcrAudio) {
+                    audio = x;
+                } else if (x != null && x.length > 4800) {
                     l.progress("simulating the audio track", 0, null);
                     final boolean[] busy = {true};
                     Thread poll = new Thread(() -> {
@@ -107,19 +135,21 @@ final class Renderer {
             }
             if (cancel) return null;
             l.progress("saving", 0, null);
-            return saveToGallery(ctx, tmp, audio, src, f -> l.progress("saving", f, null));
+            return saveToGallery(ctx, tmp, audio, takes.isEmpty() ? src : null, f -> l.progress("saving", f, null));
         } finally {
             Native.closeSource(h);
+            for (Take t : takes) t.close();
             if (dec != null) dec.stop();
             synchronized (MainActivity.HL) {
                 handle = 0;
             }
             Native.destroy(h);
+            for (Take t : takes) t.free();
             tmp.delete();
         }
     }
 
-    private void encodeVideo(long h, int nframes, File out, Listener l) throws Exception {
+    private int encodeVideo(long h, int nframes, File out, Listener l) throws Exception {
         double fps = deint ? 2 * FPS : FPS;
         MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, W, H);
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
@@ -135,16 +165,32 @@ final class Renderer {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         int[] argb = new int[W * H];
         long outIndex = 0;
+        boolean planned = over != null;
         try {
             for (int i = 0; i < nframes && !cancel; i++) {
+                while (hold && !cancel) Thread.sleep(20);
+                Uri u = asked.poll();
+                if (u == null && planned && i >= overSec * FPS) u = over;
+                if (u != null) {
+                    planned = false;
+                    takes.add(new Take(ctx, u, false, fit, h));
+                }
                 boolean show = (i % 3) == 0;
                 Native.nextFrame(h, show ? argb : null);
+                int last = takes.size() - 1;
+                while (last >= 0 && Native.overStart(h, last) < 0) last--;
+                if (last >= 0) {
+                    double d = takes.get(last).durationSec;
+                    long end = Native.overEnd(h);
+                    if (d > 0) nframes = (int) (Native.overStart(h, last) / 2 + Math.ceil(d * FPS));
+                    if (end >= 0) nframes = d > 0 ? (int) Math.min(nframes, (end - 1) / 2) : (int) ((end - 1) / 2);
+                }
                 int[] fields = deint ? new int[]{0, 1} : new int[]{-1};
                 for (int fld : fields) {
                     int ii;
                     while ((ii = enc.dequeueInputBuffer(10000)) < 0) {
                         drain(enc, mux, info, track, started, false);
-                        if (cancel) return;
+                        if (cancel) return nframes;
                     }
                     Image im = enc.getInputImage(ii);
                     Image.Plane[] p = im.getPlanes();
@@ -161,6 +207,7 @@ final class Renderer {
             while ((ii = enc.dequeueInputBuffer(10000)) < 0) drain(enc, mux, info, track, started, false);
             enc.queueInputBuffer(ii, 0, 0, (long) (outIndex * 1e6 / fps), MediaCodec.BUFFER_FLAG_END_OF_STREAM);
             drain(enc, mux, info, track, started, true);
+            return nframes;
         } finally {
             enc.stop();
             enc.release();
@@ -195,9 +242,9 @@ final class Renderer {
         }
     }
 
-    private float[] decodeAudio48kMono() throws Exception {
+    private float[] decodeAudio48kMono(Uri file) throws Exception {
         MediaExtractor ex = new MediaExtractor();
-        ex.setDataSource(ctx, src, null);
+        ex.setDataSource(ctx, file, null);
         int ti = VideoDecoder.findTrack(ex, "audio/");
         if (ti < 0) {
             ex.release();

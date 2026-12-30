@@ -1,7 +1,3 @@
-# vcr sim 
+# vcr sim (android)
 
-cool little vhs c++ engine inside an android app. 
-
-cool little screenshots (if i remember to add them) ------>
-
-merry christmas
+cool little vhs c++ engine inside an android app.

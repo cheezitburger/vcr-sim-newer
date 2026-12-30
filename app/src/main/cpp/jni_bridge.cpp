@@ -118,6 +118,8 @@ public:
         }
         cv_.wait(lk, [&] { return closed_ || pts < last_req_ + 0.35; });
         if (closed_) return false;
+        if (last_pts_ >= 0 && pts > last_pts_) step_ = std::min(0.2, pts - last_pts_);
+        last_pts_ = std::max(last_pts_, pts);
         frames_[pts] = std::move(f);
         while (frames_.size() > 2) {
             auto it = frames_.begin();
@@ -139,8 +141,11 @@ public:
     void end() {
         std::lock_guard<std::mutex> lk(mu_);
         eof_ = true;
+        len_ = std::max<int64_t>(1, (int64_t)std::ceil((last_pts_ + step_) * 2 * FPS));
         cv_.notify_all();
     }
+
+    int64_t length() const override { return len_; }
 
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -174,7 +179,8 @@ private:
     std::vector<std::shared_ptr<std::vector<uint8_t>>> pool_;
     bool eof_ = false, closed_ = false, live_ = false, live_init_ = false;
     double live_off_ = 0;
-    double last_req_ = -1e9;
+    double last_req_ = -1e9, last_pts_ = -1, step_ = 1 / 30.0;
+    std::atomic<int64_t> len_{-1};
     int64_t pushed_ = 0, skips_ = 0;
     std::shared_ptr<const std::vector<uint8_t>> blank_;
 };
@@ -321,12 +327,12 @@ JNIEXPORT void JNICALL Java_com_vcrsim_app_Native_crumb(JNIEnv* env, jclass, jst
 
 JNIEXPORT jlong JNICALL Java_com_vcrsim_app_Native_create(JNIEnv*, jclass) { return reinterpret_cast<jlong>(new Holder()); }
 
-JNIEXPORT void JNICALL Java_com_vcrsim_app_Native_start(JNIEnv* env, jclass, jlong h, jstring preset, jint gen, jlong seed, jobjectArray keys,
+JNIEXPORT void JNICALL Java_com_vcrsim_app_Native_start(JNIEnv* env, jclass, jlong h, jint gen, jlong seed, jobjectArray keys,
                                                         jdoubleArray vals) {
     GUARD_BEGIN
     crumb("engine start");
     Holder* o = H_(h);
-    std::unique_ptr<Engine> e(new Engine(o->src, jstr(env, preset), gen, (uint64_t)seed, 0));
+    std::unique_ptr<Engine> e(new Engine(o->src, gen, (uint64_t)seed, 0));
     if (keys && vals) {
         jsize n = std::min(env->GetArrayLength(keys), env->GetArrayLength(vals));
         std::vector<jdouble> v(n);
@@ -568,21 +574,20 @@ JNIEXPORT void JNICALL Java_com_vcrsim_app_Native_setParam(JNIEnv* env, jclass, 
     if (o->eng) o->eng->params().set(jstr(env, key), v);
 }
 
-JNIEXPORT jdouble JNICALL Java_com_vcrsim_app_Native_presetValue(JNIEnv* env, jclass, jstring preset, jstring key) {
+JNIEXPORT jdouble JNICALL Java_com_vcrsim_app_Native_baseValue(JNIEnv* env, jclass, jstring key) {
     double v = 0;
-    make_params(jstr(env, preset)).get(jstr(env, key), v);
+    Params().get(jstr(env, key), v);
     return v;
 }
 
-JNIEXPORT jobjectArray JNICALL Java_com_vcrsim_app_Native_presets(JNIEnv* env, jclass) {
-    auto names = preset_names();
-    jobjectArray arr = env->NewObjectArray((jsize)names.size(), env->FindClass("java/lang/String"), nullptr);
-    for (size_t i = 0; i < names.size(); i++) env->SetObjectArrayElement(arr, (jsize)i, env->NewStringUTF(names[i].c_str()));
-    return arr;
-}
-
-JNIEXPORT jstring JNICALL Java_com_vcrsim_app_Native_findPreset(JNIEnv* env, jclass, jstring name) {
-    return env->NewStringUTF(find_preset(jstr(env, name)).c_str());
+JNIEXPORT jstring JNICALL Java_com_vcrsim_app_Native_dpsp(JNIEnv* env, jclass) {
+    std::string s;
+    char b[32];
+    for (auto& kv : DPSP::roll()) {
+        std::snprintf(b, sizeof b, "%.5g", kv.second);
+        s += (s.empty() ? "" : ",") + kv.first + "=" + b;
+    }
+    return env->NewStringUTF(s.c_str());
 }
 
 JNIEXPORT void JNICALL Java_com_vcrsim_app_Native_event(JNIEnv* env, jclass, jlong h, jstring kind) {
@@ -593,6 +598,33 @@ JNIEXPORT void JNICALL Java_com_vcrsim_app_Native_event(JNIEnv* env, jclass, jlo
 JNIEXPORT void JNICALL Java_com_vcrsim_app_Native_setGen(JNIEnv*, jclass, jlong h, jint g) {
     Holder* o = H_(h);
     if (o->eng) o->eng->set_gen(g);
+}
+
+JNIEXPORT void JNICALL Java_com_vcrsim_app_Native_recordOver(JNIEnv*, jclass, jlong h, jlong take) {
+    if (H_(h)->eng) H_(h)->eng->record_over(H_(take)->src);
+}
+
+JNIEXPORT jlong JNICALL Java_com_vcrsim_app_Native_overStart(JNIEnv*, jclass, jlong h, jint i) {
+    if (!H_(h)->eng) return -1;
+    auto v = H_(h)->eng->overs();
+    return i >= 0 && i < (jint)v.size() ? (jlong)v[i] : -1;
+}
+
+JNIEXPORT jlong JNICALL Java_com_vcrsim_app_Native_overEnd(JNIEnv*, jclass, jlong h) {
+    return H_(h)->eng ? (jlong)H_(h)->eng->over_end() : -1;
+}
+
+JNIEXPORT jfloatArray JNICALL Java_com_vcrsim_app_Native_overAudio(JNIEnv* env, jclass, jlong h, jfloatArray xa, jfloatArray ta, jdouble t0,
+                                                                  jdouble len) {
+    GUARD_BEGIN
+    std::vector<float> x(xa ? env->GetArrayLength(xa) : 0), t(ta ? env->GetArrayLength(ta) : 0);
+    if (!x.empty()) env->GetFloatArrayRegion(xa, 0, (jsize)x.size(), x.data());
+    if (!t.empty()) env->GetFloatArrayRegion(ta, 0, (jsize)t.size(), t.data());
+    over_audio(x, t, t0, len, H_(h)->eng ? H_(h)->eng->params() : Params());
+    jfloatArray r = env->NewFloatArray((jsize)x.size());
+    if (r) env->SetFloatArrayRegion(r, 0, (jsize)x.size(), x.data());
+    return r;
+    GUARD_END(nullptr)
 }
 
 JNIEXPORT void JNICALL Java_com_vcrsim_app_Native_setMacrovision(JNIEnv*, jclass, jboolean on) { set_macrovision(on == JNI_TRUE); }
